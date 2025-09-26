@@ -1,0 +1,140 @@
+version: '3.8'
+
+services:
+  # PostgreSQL 数据库服务
+  postgres:
+    image: postgres:15
+    container_name: crawler_postgres
+    environment:
+      POSTGRES_DB: crawler_db
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: secret
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - crawler_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d crawler_db"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Colly 微服务 (Go + Gin + Colly)
+  colly-service:
+    build: ./colly-service
+    container_name: colly-service
+    ports:
+      - "8001:8000"
+    environment:
+      - PORT=8000
+      - DATABASE_URL=postgres://admin:secret@postgres:5432/crawler_db?sslmode=disable
+      - GIN_MODE=release
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - crawler_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Scrapy 微服务 (Python + FastAPI + Scrapy)
+  scrapy-service:
+    build: ./scrapy-service
+    container_name: scrapy-service
+    ports:
+      - "8002:8002"
+    environment:
+      - PORT=8002
+      - DATABASE_URL=postgres://admin:secret@postgres:5432/crawler_db?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - crawler_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8004/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Crawlee 微服务 (Node.js + Express + Crawlee)
+  crawlee-service:
+    build: ./crawlee-service
+    container_name: crawlee-service
+    ports:
+      - "8003:8000"
+    environment:
+      - PORT=8000
+      - DATABASE_URL=postgres://admin:secret@postgres:5432/crawler_db?sslmode=disable
+      - NODE_ENV=production
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - crawler_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Playwright 微服务 (Python + FastAPI + Playwright)
+  playwright-service:
+    build: ./playwright-service
+    container_name: playwright-service
+    ports:
+      - "8004:8004"
+    environment:
+      - PORT=8004
+      - DATABASE_URL=postgres://admin:secret@postgres:5432/crawler_db?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - crawler_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Orchestrator 编排服务 (Python + FastAPI)
+  orchestrator-service:
+    build: ./orchestrator-service
+    container_name: orchestrator-service
+    ports:
+      - "8000:8000"
+    environment:
+      - COLLY_URL=http://colly-service:8000
+      - SCRAPY_URL=http://scrapy-service:8002
+      - CRAWLEE_URL=http://crawlee-service:8000
+      - PLAYWRIGHT_URL=http://playwright-service:8004
+    depends_on:
+      colly-service:
+        condition: service_healthy
+      scrapy-service:
+        condition: service_healthy
+      crawlee-service:
+        condition: service_healthy
+      playwright-service:
+        condition: service_healthy
+    networks:
+      - crawler_network
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+
+networks:
+  crawler_network:
+    driver: bridge
