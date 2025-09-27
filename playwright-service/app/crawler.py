@@ -34,46 +34,42 @@ class PlaywrightCrawler:
     async def crawl_page(self, url: str) -> dict:
         """爬取页面内容"""
         if not self.browser:
-            # 模拟模式：返回模拟数据
-            logger.info(f"模拟模式：爬取页面 {url}")
-            return {
-                'url': url,
-                'title': f"模拟标题 - {url}",
-                'content': f"这是 {url} 的模拟内容。在实际环境中，这里会显示从页面提取的真实内容。"
-            }
-        
+            logger.warning("Browser not initialized, attempting to start Playwright browser on demand")
+            try:
+                await self.start_browser()
+            except Exception as e:
+                raise RuntimeError(f"Failed to initialize Playwright browser: {e}")
+            if not self.browser:
+                raise RuntimeError("Playwright browser is not available")
+
         try:
             page = await self.browser.new_page()
-            
-            # 访问页面
             await page.goto(url, wait_until='networkidle')
-            
-            # 获取页面标题
+
             title = await page.title()
-            
-            # 获取页面内容（提取所有 p 标签的文本）
             content_elements = await page.query_selector_all('p')
             content_list = []
             for element in content_elements:
                 text = await element.text_content()
                 if text and text.strip():
                     content_list.append(text.strip())
-            
+
             content = '\n'.join(content_list)
-            
+            html = await page.content()
             await page.close()
-            
+
             logger.info(f"页面爬取成功: {url}")
             return {
                 'url': url,
                 'title': title,
-                'content': content
+                'content': content,
+                'html': html
             }
-            
+
         except Exception as e:
             logger.error(f"爬取页面失败: {url}, 错误: {e}")
             raise
-    
+
     async def __aenter__(self):
         """异步上下文管理器入口"""
         await self.start_browser()

@@ -7,6 +7,7 @@ class CrawlResult(BaseModel):
     url: str
     title: str
     content: str
+    html: Optional[str] = None
     source: str
     timestamp: datetime
     
@@ -29,6 +30,7 @@ class Page(BaseModel):
     url: str
     title: str
     content: str
+    html: Optional[str] = None
     source: str
     timestamp: datetime
     created_at: Optional[datetime] = None

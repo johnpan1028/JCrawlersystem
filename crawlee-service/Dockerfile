@@ -12,11 +12,13 @@ RUN apk add --no-cache \
     freetype-dev \
     harfbuzz \
     ca-certificates \
-    ttf-freefont
+    ttf-freefont \
+    curl
 
 # 设置 Puppeteer 使用系统安装的 Chromium
 ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium-browser
+ENV PORT=8000
 
 # 复制 package.json 和 package-lock.json
 COPY package*.json ./
@@ -39,11 +41,11 @@ RUN chown -R crawlee:nodejs /app
 USER crawlee
 
 # 暴露端口
-EXPOSE 8003
+EXPOSE 8000
 
 # 健康检查
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD node -e "require('http').get('http://localhost:8003/health', (res) => { process.exit(res.statusCode === 200 ? 0 : 1) })"
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost:8000/health || exit 1
 
-# 启动应用
+# 启动命令
 CMD ["npm", "start"]

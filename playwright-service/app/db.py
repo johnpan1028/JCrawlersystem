@@ -1,5 +1,6 @@
 import os
 import asyncpg
+import re
 import aiosqlite
 from typing import Optional
 import logging
@@ -22,7 +23,13 @@ class Database:
                 logger.info(f"SQLite 数据库连接成功: {self.sqlite_path}")
                 await self.create_table_sqlite()
             else:
-                self.pool = await asyncpg.create_pool(self.database_url)
+                db_url = self.database_url
+                connect_kwargs = {}
+                if 'sslmode=disable' in db_url or 'ssl=false' in db_url:
+                    connect_kwargs['ssl'] = False
+                    db_url = re.sub(r'\?sslmode=disable', '', db_url)
+                    db_url = re.sub(r'\?ssl=false', '', db_url)
+                self.pool = await asyncpg.create_pool(db_url, **connect_kwargs)
                 logger.info("PostgreSQL 数据库连接池创建成功")
                 await self.create_table()
         except Exception as e:
@@ -66,7 +73,7 @@ class Database:
         """
         
         async with self.pool.acquire() as connection:
-            row = await connection.fetchrow(insert_query, url, title, content)
+            row = await connection.fetchrow(insert_query, url, title, content, source, timestamp)
             page_id = row['id']
             logger.info(f"页面数据插入成功，ID: {page_id}")
             return page_id

@@ -1,0 +1,20 @@
+# Database ORM and Migration
+SQLAlchemy==2.0.23
+alembic==1.13.1
+
+# PostgreSQL driver
+psycopg2-binary==2.9.9
+
+# Environment variable management
+python-dotenv==1.0.0
+
+# Data validation and serialization
+pydantic==2.5.2
+
+# Logging and utilities
+rich==13.7.0
+click==8.1.7
+
+# Development and testing (optional)
+pytest==7.4.3
+pytest-asyncio==0.21.1

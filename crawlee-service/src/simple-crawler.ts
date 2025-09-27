@@ -7,6 +7,7 @@ export interface CrawlResult {
   url: string;
   title: string;
   content: string;
+  html: string;
   source: string;
   timestamp: string;
 }

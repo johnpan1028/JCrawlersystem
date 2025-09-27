@@ -1,0 +1,145 @@
+import os
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from typing import Optional, Dict, Any
+import logging
+
+# 配置日志
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+class Database:
+    def __init__(self):
+        self.database_url = os.getenv('DATABASE_URL')
+        if not self.database_url:
+            raise ValueError("DATABASE_URL environment variable is required")
+        
+        self.connection = None
+        self.connect()
+        self.create_tables()
+    
+    def connect(self):
+        """建立数据库连接"""
+        try:
+            self.connection = psycopg2.connect(
+                self.database_url,
+                cursor_factory=RealDictCursor
+            )
+            self.connection.autocommit = True
+            logger.info("Database connected successfully")
+        except Exception as e:
+            logger.error(f"Database connection failed: {e}")
+            raise
+    
+    def create_tables(self):
+        """创建必要的数据表"""
+        create_table_sql = """
+        CREATE TABLE IF NOT EXISTS content_fingerprints (
+            id SERIAL PRIMARY KEY,
+            url VARCHAR(2048) NOT NULL,
+            simhash_value BIGINT NOT NULL,
+            clean_text TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(url)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_simhash_value ON content_fingerprints(simhash_value);
+        CREATE INDEX IF NOT EXISTS idx_url ON content_fingerprints(url);
+        """
+
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute(create_table_sql)
+            logger.info("Tables created successfully")
+        except Exception as e:
+            logger.error(f"Failed to create tables: {e}")
+            raise
+
+    def _calculate_hamming_distance(self, hash1: int, hash2: int) -> int:
+        return bin(hash1 ^ hash2).count('1')
+
+    def insert_content(self, url: str, simhash_value: int, clean_text: str) -> int:
+        """插入新内容记录"""
+        insert_sql = """
+        INSERT INTO content_fingerprints (url, simhash_value, clean_text)
+        VALUES (%s, %s, %s)
+        ON CONFLICT (url) DO UPDATE SET
+            simhash_value = EXCLUDED.simhash_value,
+            clean_text = EXCLUDED.clean_text,
+            created_at = CURRENT_TIMESTAMP
+        RETURNING id;
+        """
+        
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute(insert_sql, (url, simhash_value, clean_text))
+                result = cursor.fetchone()
+                return result['id']
+        except Exception as e:
+            logger.error(f"Failed to insert content: {e}")
+            raise
+    
+    def find_similar_content(self, simhash_value: int, threshold: int = 3) -> Optional[Dict[Any, Any]]:
+        """查找相似内容"""
+        query = "SELECT id, url, simhash_value, clean_text, created_at FROM content_fingerprints;"
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute(query)
+                rows = cursor.fetchall() or []
+        except Exception as e:
+            logger.error(f"Failed to query similar content: {e}")
+            raise
+
+        best_match: Optional[Dict[Any, Any]] = None
+        best_distance: Optional[int] = None
+
+        for row in rows:
+            distance = self._calculate_hamming_distance(simhash_value, row['simhash_value'])
+            if distance <= threshold:
+                if best_match is None or distance < best_distance:
+                    best_match = dict(row)
+                    best_distance = distance
+
+        if best_match is not None and best_distance is not None:
+            best_match['hamming_distance'] = best_distance
+        return best_match
+
+    def get_content_by_id(self, content_id: int) -> Optional[Dict[Any, Any]]:
+        """根据ID获取内容"""
+        select_sql = """
+        SELECT id, url, simhash_value, clean_text, created_at
+        FROM content_fingerprints
+        WHERE id = %s;
+        """
+        
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute(select_sql, (content_id,))
+                result = cursor.fetchone()
+                return dict(result) if result else None
+        except Exception as e:
+            logger.error(f"Failed to get content by id: {e}")
+            raise
+    
+    def close(self):
+        """关闭数据库连接"""
+        if self.connection:
+            self.connection.close()
+            logger.info("Database connection closed")
+
+# 全局数据库实例
+db = None
+
+def get_database() -> Database:
+    """获取数据库实例"""
+    global db
+    if db is None:
+        db = Database()
+    return db
+
+def close_database():
+    """关闭数据库连接"""
+    global db
+    if db:
+        db.close()
+        db = None

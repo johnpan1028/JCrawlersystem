@@ -3,8 +3,12 @@ from pydantic import BaseModel
 import httpx
 import os
 import asyncio
-from typing import Dict, Any
+from typing import Dict, Any, Optional, List
 from .utils import select_service, get_service_url
+from .database import db_ops
+import logging
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -76,6 +80,25 @@ async def crawl(request: CrawlRequest):
             # 确保返回的数据包含source字段
             if "source" not in result:
                 result["source"] = service_name
+            
+            # 保存到数据库
+            try:
+                saved_page = db_ops.save_raw_page(
+                    url=request.url,
+                    title=result.get("title", ""),
+                    content_raw=result.get("content", ""),
+                    source=service_name,
+                    simhash=result.get("simhash")
+                )
+                if saved_page:
+                    logger.info(f"Successfully saved page to database: {request.url}")
+                    result["database_id"] = saved_page.id
+                else:
+                    logger.warning(f"Failed to save page to database: {request.url}")
+            except Exception as e:
+                logger.error(f"Database save error for {request.url}: {e}")
+                # 不影响主要功能，继续返回结果
+            
             return result
         else:
             if isinstance(error, dict):
@@ -113,3 +136,59 @@ async def health():
         status=overall_status,
         services=services_status
     )
+
+@router.get("/database/stats")
+async def database_stats():
+    """
+    获取数据库统计信息
+    """
+    try:
+        # 获取各来源的页面数量统计
+        source_counts = db_ops.get_page_count_by_source()
+        
+        # 获取最近的页面
+        recent_pages = db_ops.get_recent_pages(limit=5)
+        recent_pages_data = [
+            {
+                "id": page.id,
+                "url": page.url,
+                "title": page.title,
+                "source": page.source,
+                "fetched_at": page.fetched_at.isoformat() if page.fetched_at else None
+            }
+            for page in recent_pages
+        ]
+        
+        return {
+            "status": "ok",
+            "total_pages": sum(source_counts.values()),
+            "pages_by_source": source_counts,
+            "recent_pages": recent_pages_data
+        }
+    except Exception as e:
+        logger.error(f"Database stats error: {e}")
+        return {
+            "status": "error",
+            "error": str(e)
+        }
+
+@router.get("/database/health")
+async def database_health():
+    """
+    检查数据库连接健康状态
+    """
+    from .database import test_db_connection
+    
+    try:
+        is_healthy = test_db_connection()
+        return {
+            "status": "ok" if is_healthy else "error",
+            "database_connected": is_healthy
+        }
+    except Exception as e:
+        logger.error(f"Database health check error: {e}")
+        return {
+            "status": "error",
+            "database_connected": False,
+            "error": str(e)
+        }

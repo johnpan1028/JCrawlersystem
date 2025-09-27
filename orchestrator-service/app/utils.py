@@ -88,10 +88,10 @@ def get_service_url(service_name: str) -> str:
     根据服务名称获取对应的服务URL
     """
     service_urls = {
-        "colly": os.getenv("COLLY_URL", "http://localhost:8001"),
-        "scrapy": os.getenv("SCRAPY_URL", "http://localhost:8002"),
-        "crawlee": os.getenv("CRAWLEE_URL", "http://localhost:8003"),
-        "playwright": os.getenv("PLAYWRIGHT_URL", "http://localhost:8004")
+        "colly": os.getenv("COLLY_SERVICE_URL", "http://localhost:9010"),
+        "scrapy": os.getenv("SCRAPY_SERVICE_URL", "http://localhost:9011"),
+        "crawlee": os.getenv("CRAWLEE_SERVICE_URL", "http://localhost:9012"),
+        "playwright": os.getenv("PLAYWRIGHT_SERVICE_URL", "http://localhost:9013")
     }
     
     return service_urls.get(service_name, service_urls["colly"])

@@ -1,125 +1,364 @@
-version: '3.8'
+version: "3.9"
+
+networks:
+  crawler-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
 
 services:
-  # PostgreSQL 数据库服务
+  # === 数据库 ===
   postgres:
     image: postgres:15
-    container_name: crawler_postgres
+    container_name: postgres
+    restart: unless-stopped
     environment:
-      POSTGRES_DB: crawler_db
       POSTGRES_USER: admin
       POSTGRES_PASSWORD: secret
+      POSTGRES_DB: crawler_db
     ports:
       - "5432:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
-      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./data/postgres:/var/lib/postgresql/data
     networks:
-      - crawler_network
+      - crawler-network
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U admin -d crawler_db"]
       interval: 30s
       timeout: 10s
       retries: 3
+      start_period: 40s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
 
-  # Colly 微服务 (Go + Gin + Colly)
+  # === 爬虫微服务 ===
   colly-service:
     build: ./colly-service
     container_name: colly-service
+    restart: unless-stopped
     ports:
-      - "8001:8000"
+      - "9010:8000"
     environment:
-      - PORT=8000
-      - DATABASE_URL=postgres://admin:secret@postgres:5432/crawler_db?sslmode=disable
-      - GIN_MODE=release
+      PORT: 8000
+      DATABASE_URL: postgres://admin:secret@postgres:5432/crawler_db?sslmode=disable
+    networks:
+      - crawler-network
     depends_on:
       postgres:
         condition: service_healthy
-    networks:
-      - crawler_network
-    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+        reservations:
+          cpus: '0.25'
+          memory: 256M
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+      test: ["CMD-SHELL", "curl -fsS http://localhost:${PORT:-8000}/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
 
-  # Scrapy 微服务 (Python + FastAPI + Scrapy)
   scrapy-service:
     build: ./scrapy-service
     container_name: scrapy-service
+    restart: unless-stopped
     ports:
-      - "8002:8002"
+      - "9011:8000"
     environment:
-      - PORT=8002
-      - DATABASE_URL=postgres://admin:secret@postgres:5432/crawler_db?sslmode=disable
+      PORT: 8000
+      DATABASE_URL: postgres://admin:secret@postgres:5432/crawler_db?sslmode=disable
+    networks:
+      - crawler-network
     depends_on:
       postgres:
         condition: service_healthy
-    networks:
-      - crawler_network
-    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+        reservations:
+          cpus: '0.25'
+          memory: 256M
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8004/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+      test: ["CMD-SHELL", "curl -fsS http://localhost:${PORT:-8000}/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
 
-  # Crawlee 微服务 (Node.js + Express + Crawlee)
   crawlee-service:
     build: ./crawlee-service
     container_name: crawlee-service
+    restart: unless-stopped
     ports:
-      - "8003:8000"
+      - "9012:8000"
     environment:
-      - PORT=8000
-      - DATABASE_URL=postgres://admin:secret@postgres:5432/crawler_db?sslmode=disable
-      - NODE_ENV=production
+      PORT: 8000
+      DATABASE_URL: postgres://admin:secret@postgres:5432/crawler_db?sslmode=disable
+    networks:
+      - crawler-network
     depends_on:
       postgres:
         condition: service_healthy
-    networks:
-      - crawler_network
-    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+        reservations:
+          cpus: '0.25'
+          memory: 256M
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+      test: ["CMD-SHELL", "curl -fsS http://localhost:${PORT:-8000}/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
 
-  # Playwright 微服务 (Python + FastAPI + Playwright)
   playwright-service:
     build: ./playwright-service
     container_name: playwright-service
+    restart: unless-stopped
     ports:
-      - "8004:8004"
+      - "9013:8000"
     environment:
-      - PORT=8004
-      - DATABASE_URL=postgres://admin:secret@postgres:5432/crawler_db?sslmode=disable
+      PORT: 8000
+      DATABASE_URL: postgres://admin:secret@postgres:5432/crawler_db?sslmode=disable
+    networks:
+      - crawler-network
     depends_on:
       postgres:
         condition: service_healthy
-    networks:
-      - crawler_network
-    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '1.5'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+      test: ["CMD-SHELL", "curl -fsS http://localhost:${PORT:-8000}/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 45s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
 
-  # Orchestrator 编排服务 (Python + FastAPI)
+  # === 清理微服务 ===
+  content-extractor-service:
+    build: ./content-extractor-service
+    container_name: content-extractor-service
+    restart: unless-stopped
+    ports:
+      - "9001:8000"
+    environment:
+      PORT: 8000
+    networks:
+      - crawler-network
+    deploy:
+      resources:
+        limits:
+          cpus: '0.8'
+          memory: 800M
+        reservations:
+          cpus: '0.2'
+          memory: 200M
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:${PORT:-8000}/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  noise-filter-service:
+    build: ./noise-filter-service
+    container_name: noise-filter-service
+    restart: unless-stopped
+    ports:
+      - "9002:8000"
+    environment:
+      PORT: 8000
+    networks:
+      - crawler-network
+    deploy:
+      resources:
+        limits:
+          cpus: '0.8'
+          memory: 800M
+        reservations:
+          cpus: '0.2'
+          memory: 200M
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:${PORT:-8000}/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  dedup-service:
+    build: ./dedup-service
+    container_name: dedup-service
+    restart: unless-stopped
+    ports:
+      - "9003:8000"
+    environment:
+      PORT: 8000
+      DATABASE_URL: postgres://admin:secret@postgres:5432/crawler_db?sslmode=disable
+    networks:
+      - crawler-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: '0.8'
+          memory: 800M
+        reservations:
+          cpus: '0.2'
+          memory: 200M
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:${PORT:-8000}/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  field-extractor-service:
+    build: ./field-extractor-service
+    container_name: field-extractor-service
+    restart: unless-stopped
+    ports:
+      - "9004:8000"
+    environment:
+      PORT: 8000
+    networks:
+      - crawler-network
+    deploy:
+      resources:
+        limits:
+          cpus: '0.8'
+          memory: 800M
+        reservations:
+          cpus: '0.2'
+          memory: 200M
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:${PORT:-8000}/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  summarizer-classifier-service:
+    build: ./summarizer-classifier-service
+    container_name: summarizer-classifier-service
+    restart: unless-stopped
+    ports:
+      - "9005:8000"
+    environment:
+      PORT: 8000
+    networks:
+      - crawler-network
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+        reservations:
+          cpus: '0.3'
+          memory: 300M
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:${PORT:-8000}/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # === Orchestrator ===
   orchestrator-service:
     build: ./orchestrator-service
     container_name: orchestrator-service
+    restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "9000:8000"
     environment:
-      - COLLY_URL=http://colly-service:8000
-      - SCRAPY_URL=http://scrapy-service:8002
-      - CRAWLEE_URL=http://crawlee-service:8000
-      - PLAYWRIGHT_URL=http://playwright-service:8004
+      PORT: 8000
+      COLLY_SERVICE_URL: http://colly-service:8000
+      SCRAPY_SERVICE_URL: http://scrapy-service:8000
+      CRAWLEE_SERVICE_URL: http://crawlee-service:8000
+      PLAYWRIGHT_SERVICE_URL: http://playwright-service:8000
+      CONTENT_EXTRACTOR_SERVICE_URL: http://content-extractor-service:8000
+      NOISE_FILTER_SERVICE_URL: http://noise-filter-service:8000
+      DEDUP_SERVICE_URL: http://dedup-service:8000
+      FIELD_EXTRACTOR_SERVICE_URL: http://field-extractor-service:8000
+      SUMMARIZER_CLASSIFIER_SERVICE_URL: http://summarizer-classifier-service:8000
+      DATABASE_URL: postgresql+psycopg2://admin:secret@postgres:5432/crawler_db?sslmode=disable
+    networks:
+      - crawler-network
     depends_on:
+      postgres:
+        condition: service_healthy
       colly-service:
         condition: service_healthy
       scrapy-service:
@@ -128,13 +367,32 @@ services:
         condition: service_healthy
       playwright-service:
         condition: service_healthy
-    networks:
-      - crawler_network
-    restart: unless-stopped
-
-volumes:
-  postgres_data:
-
-networks:
-  crawler_network:
-    driver: bridge
+      content-extractor-service:
+        condition: service_healthy
+      noise-filter-service:
+        condition: service_healthy
+      dedup-service:
+        condition: service_healthy
+      field-extractor-service:
+        condition: service_healthy
+      summarizer-classifier-service:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+        reservations:
+          cpus: '0.3'
+          memory: 300M
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:${PORT:-8000}/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 45s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

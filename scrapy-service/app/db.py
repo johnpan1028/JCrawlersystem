@@ -1,5 +1,6 @@
 import asyncpg
 import os
+import re
 import logging
 from typing import Optional
 from datetime import datetime
@@ -18,11 +19,18 @@ async def init_db():
     database_url = os.getenv("DATABASE_URL", "postgresql://admin:secret@localhost:5432/crawler_db")
     
     try:
+        db_url = database_url
+        connect_kwargs = {}
+        if 'sslmode=disable' in db_url or 'ssl=false' in db_url:
+            connect_kwargs['ssl'] = False
+            db_url = re.sub(r'\?sslmode=disable', '', db_url)
+            db_url = re.sub(r'\?ssl=false', '', db_url)
         pool = await asyncpg.create_pool(
-            database_url,
+            db_url,
             min_size=1,
             max_size=10,
-            command_timeout=60
+            command_timeout=60,
+            **connect_kwargs
         )
         logger.info("Database connection pool created successfully")
     except Exception as e:

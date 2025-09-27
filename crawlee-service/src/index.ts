@@ -120,7 +120,7 @@ app.use((error: Error, req: Request, res: Response, next: NextFunction) => {
 });
 
 // 获取端口号
-const PORT = process.env.PORT || 8003;
+const port = process.env.PORT || 8000;
 
 // 应用启动函数
 async function startServer() {
@@ -132,10 +132,10 @@ async function startServer() {
     logger.info('Database initialized successfully');
     
     // 启动服务器
-    const server = app.listen(PORT, () => {
-      logger.info(`Crawlee service started on port ${PORT}`);
-      logger.info(`Health check: http://localhost:${PORT}/health`);
-      logger.info(`Crawl endpoint: http://localhost:${PORT}/crawl`);
+    const server = app.listen(port, () => {
+      logger.info(`Crawlee service started on port ${port}`);
+      logger.info(`Health check: http://localhost:${port}/health`);
+      logger.info(`Crawl endpoint: http://localhost:${port}/crawl`);
     });
     
     // 优雅关闭处理

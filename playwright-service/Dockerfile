@@ -3,6 +3,8 @@ FROM python:3.11-slim
 # 设置工作目录
 WORKDIR /app
 
+ENV PORT=8000
+
 # 安装系统依赖和字体
 RUN apt-get update && apt-get install -y \
     wget \
@@ -44,8 +46,8 @@ RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app
 USER appuser
 
 # 暴露端口
-EXPOSE 8004
+EXPOSE 8000
 
 # 启动命令
 WORKDIR /app/app
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8004"]
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]

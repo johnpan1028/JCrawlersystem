@@ -23,6 +23,7 @@ class CrawlResponse(BaseModel):
     url: str
     title: str
     content: str
+    html: str
     source: str
     timestamp: str
 
@@ -117,6 +118,7 @@ async def crawl_page(request: CrawlRequest):
             url=page_data['url'],
             title=page_data['title'],
             content=page_data['content'],
+            html=page_data.get('html', ''),
             source="playwright",
             timestamp=timestamp
         )
@@ -145,5 +147,5 @@ async def root():
 if __name__ == "__main__":
     import uvicorn
     import os
-    port = int(os.getenv("PORT", 8004))
+    port = int(os.getenv("PORT", 8000))
     uvicorn.run(app, host="0.0.0.0", port=port)

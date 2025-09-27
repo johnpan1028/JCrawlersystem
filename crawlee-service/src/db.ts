@@ -22,8 +22,11 @@ export async function initDB(): Promise<void> {
   const databaseUrl = process.env.DATABASE_URL || 'postgresql://admin:secret@localhost:5432/crawler_db';
   
   try {
+    const needsSslDisable = databaseUrl.includes('sslmode=disable') || databaseUrl.includes('ssl=false');
+    const sanitizedUrl = databaseUrl.replace(/\?sslmode=disable/, '').replace(/\?ssl=false/, '');
     pool = new Pool({
-      connectionString: databaseUrl,
+      connectionString: sanitizedUrl,
+      ssl: needsSslDisable ? false : undefined,
       min: 1,
       max: 10,
       idleTimeoutMillis: 30000,

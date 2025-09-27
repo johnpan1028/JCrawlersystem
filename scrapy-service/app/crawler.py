@@ -77,6 +77,7 @@ class BasicSpider(scrapy.Spider):
                 "url": response.url,
                 "title": title,
                 "content": content,
+                "html": response.text,
                 "source": "scrapy",
                 "timestamp": datetime.utcnow()
             }
