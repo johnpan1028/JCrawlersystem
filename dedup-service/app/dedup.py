@@ -36,7 +36,7 @@ class DedupService:
         simhash = Simhash(text)
         return simhash.value
     
-    def calculate_hamming_distance(self, hash1: int, hash2: int) -> int:
+    def calculate_hamming_distance(self, hash1, hash2) -> int:
         """
         计算两个 SimHash 值的汉明距离
         
@@ -47,7 +47,10 @@ class DedupService:
         Returns:
             汉明距离
         """
-        return bin(hash1 ^ hash2).count('1')
+        # 转换为整数（处理decimal.Decimal类型）
+        hash1_int = int(hash1)
+        hash2_int = int(hash2)
+        return bin(hash1_int ^ hash2_int).count('1')
     
     def calculate_similarity_score(self, distance: int, max_bits: int = 64) -> float:
         """
@@ -78,10 +81,11 @@ class DedupService:
             current_simhash = self.calculate_simhash(clean_text)
             logger.info(f"Calculated SimHash for URL {url}: {current_simhash}")
             
-            # 在数据库中查找相似内容
+            # 在数据库中查找相似内容（排除当前URL）
             similar_content = self.db.find_similar_content(
                 current_simhash, 
-                self.similarity_threshold
+                self.similarity_threshold,
+                exclude_url=url
             )
             
             if similar_content:

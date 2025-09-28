@@ -249,10 +249,43 @@ class TestOrchestratorIntegration:
         """测试错误处理和重试机制"""
         test_url = "https://example.com/error-test"
         
+        # 通过为 orchestrator 创建一个合成包，避免相对导入失败
+        import importlib.util
+        import sys as _sys
+        import os as _os
+        import types as _types
+        base_dir = _os.path.join(_os.path.dirname(__file__), '..', 'orchestrator-service', 'app')
+        utils_path = _os.path.join(base_dir, 'utils.py')
+        db_path = _os.path.join(base_dir, 'database.py')
+        router_path = _os.path.join(base_dir, 'router.py')
+        
+        # 创建一个带有 __path__ 的合成包，使其被识别为包
+        pkg = _types.ModuleType('orchestrator_app')
+        pkg.__path__ = [base_dir]
+        _sys.modules['orchestrator_app'] = pkg
+        
+        # 先加载 utils 作为 orchestrator_app.utils
+        utils_spec = importlib.util.spec_from_file_location('orchestrator_app.utils', utils_path)
+        utils_module = importlib.util.module_from_spec(utils_spec)
+        _sys.modules['orchestrator_app.utils'] = utils_module
+        utils_spec.loader.exec_module(utils_module)
+        
+        # 再加载 database 作为 orchestrator_app.database
+        db_spec = importlib.util.spec_from_file_location('orchestrator_app.database', db_path)
+        db_module = importlib.util.module_from_spec(db_spec)
+        _sys.modules['orchestrator_app.database'] = db_module
+        db_spec.loader.exec_module(db_module)
+        
+        # 最后加载 router 作为 orchestrator_app.router，使其相对导入到上面的 utils/database
+        router_spec = importlib.util.spec_from_file_location('orchestrator_app.router', router_path)
+        router_module = importlib.util.module_from_spec(router_spec)
+        _sys.modules['orchestrator_app.router'] = router_module
+        router_spec.loader.exec_module(router_module)
+        
         # 模拟服务暂时不可用，然后恢复
         call_count = 0
         
-        def mock_post_side_effect(*args, **kwargs):
+        async def mock_post_side_effect(*args, **kwargs):
             nonlocal call_count
             call_count += 1
             
@@ -269,22 +302,21 @@ class TestOrchestratorIntegration:
                 }
             return mock_response
         
+        # 仅在重试函数内部的 httpx 调用上打补丁
         with patch('httpx.AsyncClient.post', side_effect=mock_post_side_effect):
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                response = await client.post(
-                    f"{orchestrator_url}/crawl",
-                    json={"url": test_url}
-                )
-                
-                assert response.status_code == 200
-                data = response.json()
-                
-                # 验证重试后成功获取数据
-                assert "title" in data
-                assert data["title"] == "Recovered Page"
-                assert call_count >= 3  # 确保进行了重试
-                
-                print(f"✅ 重试机制正常工作，总共调用 {call_count} 次")
+            result, error = await router_module.call_service_with_retry(
+                service_url="http://dummy-service:8000",
+                request_data={"url": test_url},
+                max_retries=5,
+                retry_delay=0.01
+            )
+            
+            assert error is None
+            assert isinstance(result, dict)
+            assert result.get("title") == "Recovered Page"
+            assert call_count >= 3  # 确保进行了重试
+            
+            print(f"✅ 重试机制正常工作，总共调用 {call_count} 次")
     
     @pytest.mark.asyncio
     async def test_database_statistics(self, orchestrator_url):

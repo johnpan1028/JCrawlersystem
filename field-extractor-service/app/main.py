@@ -41,7 +41,7 @@ async def root():
 @app.get("/health")
 async def health_check():
     """健康检查接口"""
-    return {"status": "healthy", "service": "field-extractor-service"}
+    return {"status": "ok", "service": "field-extractor-service"}
 
 @app.post("/extract", response_model=ExtractResponse)
 async def extract_fields(request: ExtractRequest):

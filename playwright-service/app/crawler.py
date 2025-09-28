@@ -32,26 +32,25 @@ class PlaywrightCrawler:
             logger.info("Playwright 已停止")
     
     async def crawl_page(self, url: str) -> dict:
-        """爬取页面内容"""
+        """爬取页面内容 - 强制真实浏览器模式"""
         if not self.browser:
-            logger.warning("Browser not initialized, attempting to start Playwright browser on demand")
-            try:
-                await self.start_browser()
-            except Exception as e:
-                raise RuntimeError(f"Failed to initialize Playwright browser: {e}")
-            if not self.browser:
-                raise RuntimeError("Playwright browser is not available")
+            logger.error("Browser not initialized - Playwright service requires real browser")
+            raise RuntimeError("Playwright browser is not available - service startup failed")
 
         try:
             page = await self.browser.new_page()
-            await page.goto(url, wait_until='networkidle')
+            
+            # 设置更长的超时时间和更严格的等待条件
+            await page.goto(url, wait_until='networkidle', timeout=30000)
 
             title = await page.title()
-            content_elements = await page.query_selector_all('p')
+            
+            # 提取更完整的内容
+            content_elements = await page.query_selector_all('p, div, article, section')
             content_list = []
             for element in content_elements:
                 text = await element.text_content()
-                if text and text.strip():
+                if text and text.strip() and len(text.strip()) > 10:
                     content_list.append(text.strip())
 
             content = '\n'.join(content_list)
@@ -68,7 +67,7 @@ class PlaywrightCrawler:
 
         except Exception as e:
             logger.error(f"爬取页面失败: {url}, 错误: {e}")
-            raise
+            raise RuntimeError(f"Failed to crawl page with real browser: {str(e)}")
 
     async def __aenter__(self):
         """异步上下文管理器入口"""

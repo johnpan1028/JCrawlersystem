@@ -5,7 +5,7 @@ import logging
 from typing import Optional
 from datetime import datetime
 
-from models import Page
+from models import RawPage
 
 logger = logging.getLogger(__name__)
 
@@ -16,7 +16,7 @@ async def init_db():
     """初始化数据库连接池"""
     global pool
     
-    database_url = os.getenv("DATABASE_URL", "postgresql://admin:secret@localhost:5432/crawler_db")
+    database_url = os.getenv("DATABASE_URL", "postgresql://admin:secret@postgres:5432/crawler_db?sslmode=disable")
     
     try:
         db_url = database_url
@@ -50,49 +50,25 @@ async def create_tables():
         logger.warning("Database not connected, skipping table creation")
         return
     
-    # 创建pages表，与Colly服务保持一致
-    create_table_query = """
-    CREATE TABLE IF NOT EXISTS pages (
-        id SERIAL PRIMARY KEY,
-        url VARCHAR(2048) NOT NULL,
-        title TEXT,
-        content TEXT,
-        source VARCHAR(50) NOT NULL,
-        timestamp TIMESTAMP WITH TIME ZONE NOT NULL,
-        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-    );
-    """
-    
-    # 创建索引
-    index_queries = [
-        "CREATE INDEX IF NOT EXISTS idx_pages_url ON pages(url);",
-        "CREATE INDEX IF NOT EXISTS idx_pages_timestamp ON pages(timestamp);",
-        "CREATE INDEX IF NOT EXISTS idx_pages_source ON pages(source);"
-    ]
-    
-    try:
-        async with pool.acquire() as conn:
-            # 创建表
-            await conn.execute(create_table_query)
-            
-            # 创建索引
-            for query in index_queries:
-                await conn.execute(query)
-                
-        logger.info("Database tables created successfully")
-    except Exception as e:
-        logger.error(f"Failed to create tables: {e}")
-        raise
+    # 使用统一的raw_pages表结构，定义在database/models.py中
+    logger.info("Using existing raw_pages table structure defined in database/models.py")
 
-async def save_page(page_data: dict) -> bool:
-    """保存页面数据到数据库"""
+async def save_raw_page(page_data: dict) -> bool:
+    """保存原始页面数据到数据库"""
     if not pool:
         logger.warning("Database not connected, skipping save")
         return False
     
     query = """
-        INSERT INTO pages (url, title, content, source, timestamp)
-        VALUES ($1, $2, $3, $4, $5)
+        INSERT INTO raw_pages (url, title, content_raw, source, fetched_at, simhash, page_metadata, status)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        ON CONFLICT (url, source) DO UPDATE SET
+            title = EXCLUDED.title,
+            content_raw = EXCLUDED.content_raw,
+            fetched_at = EXCLUDED.fetched_at,
+            simhash = EXCLUDED.simhash,
+            page_metadata = EXCLUDED.page_metadata,
+            status = EXCLUDED.status
     """
     
     try:
@@ -101,26 +77,29 @@ async def save_page(page_data: dict) -> bool:
                 query,
                 page_data["url"],
                 page_data["title"],
-                page_data["content"],
+                page_data["content_raw"],
                 page_data["source"],
-                page_data["timestamp"]
+                page_data["fetched_at"],
+                page_data.get("simhash"),
+                page_data.get("page_metadata", '{}'),
+                page_data.get("status", 'completed')
             )
-        logger.info(f"Page saved successfully: {page_data['url']}")
+        logger.info(f"Raw page saved successfully: {page_data['url']}")
         return True
     except Exception as e:
-        logger.error(f"Failed to save page {page_data['url']}: {e}")
+        logger.error(f"Failed to save raw page {page_data['url']}: {e}")
         return False
 
-async def get_page_by_url(url: str) -> Optional[Page]:
-    """根据URL获取页面数据"""
+async def get_raw_page_by_url(url: str) -> Optional[RawPage]:
+    """根据URL获取原始页面数据"""
     if not pool:
         logger.warning("Database not connected")
         return None
     
     query = """
-        SELECT id, url, title, content, source, timestamp, created_at
-        FROM pages
-        WHERE url = $1
+        SELECT id, url, title, content_raw, source, fetched_at, simhash, page_metadata, status, created_at
+        FROM raw_pages
+        WHERE url = $1 AND source = 'scrapy'
         ORDER BY created_at DESC
         LIMIT 1
     """
@@ -130,16 +109,19 @@ async def get_page_by_url(url: str) -> Optional[Page]:
             row = await conn.fetchrow(query, url)
             
             if row:
-                return Page(
+                return RawPage(
                     id=row["id"],
                     url=row["url"],
                     title=row["title"],
-                    content=row["content"],
+                    content_raw=row["content_raw"],
                     source=row["source"],
-                    timestamp=row["timestamp"],
+                    fetched_at=row["fetched_at"],
+                    simhash=row["simhash"],
+                    page_metadata=row["page_metadata"],
+                    status=row["status"],
                     created_at=row["created_at"]
                 )
     except Exception as e:
-        logger.error(f"Failed to get page by URL {url}: {e}")
+        logger.error(f"Failed to get raw page by URL {url}: {e}")
     
     return None

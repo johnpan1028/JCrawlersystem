@@ -13,6 +13,8 @@ from sqlalchemy.orm import sessionmaker, Session, scoped_session
 from sqlalchemy.pool import QueuePool
 from sqlalchemy.exc import SQLAlchemyError
 import logging
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy import func
 
 # 添加database目录到Python路径
 database_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 'database')
@@ -47,14 +49,8 @@ class DatabaseConnection:
         if database_url:
             return database_url
         
-        # 方式2: 分别配置
-        db_host = os.getenv('DB_HOST', 'localhost')
-        db_port = os.getenv('DB_PORT', '5432')
-        db_name = os.getenv('DB_NAME', 'jcrawler_db')
-        db_user = os.getenv('DB_USER', 'postgres')
-        db_password = os.getenv('DB_PASSWORD', 'postgres')
-        
-        return f"postgresql://{db_user}:{db_password}@{db_host}:{db_port}/{db_name}"
+        # 方式2: 使用统一的默认配置
+        return "postgresql+psycopg2://admin:secret@postgres:5432/crawler_db?sslmode=disable"
     
     @property
     def engine(self):
@@ -73,7 +69,8 @@ class DatabaseConnection:
                 echo=False,
                 connect_args={
                     'connect_timeout': 10,
-                    'application_name': 'orchestrator-service'
+                    'application_name': 'orchestrator-service',
+                    'client_encoding': 'utf8'
                 }
             )
         return self._engine
@@ -158,21 +155,39 @@ class DatabaseOperations:
     """
     
     @staticmethod
-    @staticmethod
     def save_raw_page(url: str, title: str, content_raw: str, source: str, simhash: Optional[int] = None, metadata: Optional[Dict[str, Any]] = None) -> Optional[RawPage]:
-        """保存原始页面内容"""
+        """保存原始页面内容（带UPSERT，避免重复URL+source导致唯一约束冲突）"""
         try:
             with get_db_session_scope() as session:
-                raw_page = RawPage(
-                    url=url,
-                    title=title,
-                    content_raw=content_raw,
-                    source=source,
-                    simhash=simhash,
-                    page_metadata=metadata or {}
+                values = {
+                    'url': url,
+                    'title': title,
+                    'content_raw': content_raw,
+                    'source': source,
+                    'simhash': simhash,
+                    'page_metadata': metadata or {}
+                }
+
+                stmt = (
+                    pg_insert(RawPage)
+                    .values(**values)
+                    .on_conflict_do_update(
+                        index_elements=[RawPage.url, RawPage.source],
+                        set_={
+                            'title': values['title'],
+                            'content_raw': values['content_raw'],
+                            'simhash': values['simhash'],
+                            'page_metadata': values['page_metadata'],
+                            'fetched_at': func.now(),
+                        }
+                    )
+                    .returning(RawPage.id)
                 )
-                session.add(raw_page)
-                session.flush()  # 获取ID
+
+                result = session.execute(stmt)
+                raw_page_id = result.scalar_one()
+                # 刷新到会话并返回 ORM 对象
+                raw_page = session.get(RawPage, raw_page_id)
                 return raw_page
         except Exception as e:
             logger.error(f"Failed to save raw page: {e}")
@@ -210,6 +225,24 @@ class DatabaseOperations:
             return None
 
     @staticmethod
+    def save_dedup_record(raw_page_id: int, duplicate_of: Optional[int], similarity_score: Optional[float], detection_method: str = 'simhash') -> Optional[DedupRecord]:
+        """保存去重检测记录到 dedup_records 表"""
+        try:
+            with get_db_session_scope() as session:
+                record = DedupRecord(
+                    raw_page_id=raw_page_id,
+                    duplicate_of=duplicate_of,
+                    similarity_score=similarity_score if similarity_score is not None else 0.0,
+                    detection_method=detection_method
+                )
+                session.add(record)
+                session.flush()
+                return record
+        except Exception as e:
+            logger.error(f"Failed to save dedup record: {e}")
+            return None
+
+    @staticmethod
     def get_raw_page_by_url(url: str, source: str = None) -> Optional[RawPage]:
         """
         根据URL获取原始页面记录
@@ -241,10 +274,10 @@ class DatabaseOperations:
         """
         try:
             with get_db_session() as session:
-                from sqlalchemy import func
+                from sqlalchemy import func as _func
                 results = session.query(
                     RawPage.source,
-                    func.count(RawPage.id).label('count')
+                    _func.count(RawPage.id).label('count')
                 ).group_by(RawPage.source).all()
                 
                 return {source: count for source, count in results}

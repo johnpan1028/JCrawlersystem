@@ -1,5 +1,5 @@
 import { PuppeteerCrawler } from 'crawlee';
-import { savePage } from './db';
+import { saveRawPage } from './db';
 import { logger } from './logger';
 
 // 爬取结果接口
@@ -7,6 +7,7 @@ export interface CrawlResult {
   url: string;
   title: string;
   content: string;
+  html: string;
   source: string;
   timestamp: Date;
 }
@@ -64,22 +65,26 @@ export async function crawlPage(url: string): Promise<CrawlResult | null> {
         
         const content = paragraphs || '';
         
+        // 获取完整的HTML内容
+        const html = await page.content();
+        
         // 创建结果对象
         const crawlResult: CrawlResult = {
           url: request.loadedUrl || request.url,
           title,
           content,
+          html,
           source: 'crawlee',
           timestamp: new Date()
         };
         
         // 保存到数据库
-         await savePage({
+        await saveRawPage({
           url: crawlResult.url,
           title: crawlResult.title,
-          content: crawlResult.content,
+          content_raw: crawlResult.html,
           source: crawlResult.source,
-          timestamp: crawlResult.timestamp
+          fetched_at: crawlResult.timestamp
         });
         
         result = crawlResult;

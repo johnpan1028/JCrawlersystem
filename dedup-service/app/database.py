@@ -23,7 +23,8 @@ class Database:
         try:
             self.connection = psycopg2.connect(
                 self.database_url,
-                cursor_factory=RealDictCursor
+                cursor_factory=RealDictCursor,
+                client_encoding='utf8'
             )
             self.connection.autocommit = True
             logger.info("Database connected successfully")
@@ -37,7 +38,7 @@ class Database:
         CREATE TABLE IF NOT EXISTS content_fingerprints (
             id SERIAL PRIMARY KEY,
             url VARCHAR(2048) NOT NULL,
-            simhash_value BIGINT NOT NULL,
+            simhash_value NUMERIC(20) NOT NULL,
             clean_text TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(url)
@@ -55,8 +56,25 @@ class Database:
             logger.error(f"Failed to create tables: {e}")
             raise
 
-    def _calculate_hamming_distance(self, hash1: int, hash2: int) -> int:
-        return bin(hash1 ^ hash2).count('1')
+    def _calculate_hamming_distance(self, hash1, hash2) -> int:
+        """计算两个SimHash值的汉明距离 - 纯Python实现避免PostgreSQL BIT_COUNT问题"""
+        try:
+            # 转换为整数（处理decimal.Decimal类型）
+            hash1_int = int(hash1)
+            hash2_int = int(hash2)
+            
+            # 计算异或并统计1的个数
+            xor_result = hash1_int ^ hash2_int
+            distance = bin(xor_result).count('1')
+            
+            # 验证距离在合理范围内（0-64位）
+            if distance < 0 or distance > 64:
+                logger.warning(f"Unusual hamming distance {distance} for hashes {hash1_int} and {hash2_int}")
+            
+            return distance
+        except Exception as e:
+            logger.error(f"Error calculating hamming distance: {e}")
+            raise
 
     def insert_content(self, url: str, simhash_value: int, clean_text: str) -> int:
         """插入新内容记录"""
@@ -79,13 +97,21 @@ class Database:
             logger.error(f"Failed to insert content: {e}")
             raise
     
-    def find_similar_content(self, simhash_value: int, threshold: int = 3) -> Optional[Dict[Any, Any]]:
-        """查找相似内容"""
-        query = "SELECT id, url, simhash_value, clean_text, created_at FROM content_fingerprints;"
+    def find_similar_content(self, simhash_value: int, threshold: int = 3, exclude_url: str = None) -> Optional[Dict[Any, Any]]:
+        """查找相似内容 - 使用Python计算汉明距离避免PostgreSQL的BIT_COUNT问题"""
+        # 优化查询：先获取所有simhash值，然后在Python中计算汉明距离
+        if exclude_url:
+            query = "SELECT id, url, simhash_value, clean_text, created_at FROM content_fingerprints WHERE url != %s ORDER BY id;"
+            params = (exclude_url,)
+        else:
+            query = "SELECT id, url, simhash_value, clean_text, created_at FROM content_fingerprints ORDER BY id;"
+            params = ()
+            
         try:
             with self.connection.cursor() as cursor:
-                cursor.execute(query)
+                cursor.execute(query, params)
                 rows = cursor.fetchall() or []
+                logger.info(f"Found {len(rows)} existing content records for similarity check (excluding {exclude_url if exclude_url else 'none'})")
         except Exception as e:
             logger.error(f"Failed to query similar content: {e}")
             raise
@@ -93,15 +119,27 @@ class Database:
         best_match: Optional[Dict[Any, Any]] = None
         best_distance: Optional[int] = None
 
+        # 在Python中计算汉明距离，避免PostgreSQL的BIT_COUNT函数问题
         for row in rows:
-            distance = self._calculate_hamming_distance(simhash_value, row['simhash_value'])
-            if distance <= threshold:
-                if best_match is None or distance < best_distance:
-                    best_match = dict(row)
-                    best_distance = distance
+            try:
+                distance = self._calculate_hamming_distance(simhash_value, row['simhash_value'])
+                logger.debug(f"Hamming distance between {simhash_value} and {row['simhash_value']}: {distance}")
+                
+                if distance <= threshold:
+                    if best_match is None or distance < best_distance:
+                        best_match = dict(row)
+                        best_distance = distance
+                        logger.info(f"Found better match: ID {row['id']}, distance {distance}")
+            except Exception as e:
+                logger.warning(f"Error calculating distance for record {row['id']}: {e}")
+                continue
 
         if best_match is not None and best_distance is not None:
             best_match['hamming_distance'] = best_distance
+            logger.info(f"Best match found: ID {best_match['id']}, distance {best_distance}")
+        else:
+            logger.info("No similar content found within threshold")
+            
         return best_match
 
     def get_content_by_id(self, content_id: int) -> Optional[Dict[Any, Any]]:

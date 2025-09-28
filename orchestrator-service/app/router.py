@@ -1,11 +1,13 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 import httpx
 import os
+import time
 import asyncio
+import random
 from typing import Dict, Any, Optional, List
-from .utils import select_service, get_service_url
-from .database import db_ops
+from .utils import select_service, get_service_url, select_service_with_fallback, update_service_stats, check_service_health
+from .database import DatabaseOperations
 import logging
 
 logger = logging.getLogger(__name__)
@@ -14,6 +16,7 @@ router = APIRouter()
 
 class CrawlRequest(BaseModel):
     url: str
+    force_service: Optional[str] = None
 
 class HealthResponse(BaseModel):
     status: str
@@ -22,7 +25,11 @@ class HealthResponse(BaseModel):
 async def call_service_with_retry(service_url: str, request_data: dict, max_retries: int = 5, retry_delay: float = 2.0):
     """
     调用下游服务，带有重试机制
+    - 对 5xx、429、408 等可恢复错误进行重试
+    - 指数退避 + 抖动，避免惊群
     """
+    retryable_statuses = {429, 408}
+    max_delay = 10.0
     for attempt in range(max_retries):
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
@@ -30,82 +37,144 @@ async def call_service_with_retry(service_url: str, request_data: dict, max_retr
                     f"{service_url}/crawl",
                     json=request_data
                 )
-                
-                if response.status_code == 200:
+                status = response.status_code
+
+                if status == 200:
                     return response.json(), None
-                elif response.status_code == 503 or response.status_code >= 500:
-                    # 服务不可用或服务器错误，进行重试
+                elif status >= 500 or status in retryable_statuses:
+                    # 服务不可用或服务器错误/限流/超时，进行重试
                     if attempt < max_retries - 1:
-                        await asyncio.sleep(retry_delay)
+                        backoff = min(retry_delay * (2 ** attempt), max_delay)
+                        jitter = random.uniform(0, 0.2)
+                        sleep_for = backoff + jitter
+                        logger.warning(
+                            f"Downstream {service_url} returned {status} on attempt {attempt+1}/{max_retries}. "
+                            f"Retrying in {sleep_for:.2f}s..."
+                        )
+                        await asyncio.sleep(sleep_for)
                         continue
-                    else:
-                        return None, f"Service returned status {response.status_code} after {max_retries} attempts"
-                else:
-                    # 其他错误状态码，不重试
-                    try:
-                        error_data = response.json()
-                        return None, error_data
-                    except:
-                        return None, f"Service returned status {response.status_code}"
-                        
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.RequestError) as e:
-            # 连接失败或超时，进行重试
+
+        except Exception as e:
             if attempt < max_retries - 1:
-                await asyncio.sleep(retry_delay)
+                backoff = min(retry_delay * (2 ** attempt), max_delay)
+                jitter = random.uniform(0, 0.2)
+                sleep_for = backoff + jitter
+                logger.warning(
+                    f"Exception calling downstream {service_url} on attempt {attempt+1}/{max_retries}: {e}. "
+                    f"Retrying in {sleep_for:.2f}s..."
+                )
+                await asyncio.sleep(sleep_for)
                 continue
             else:
-                return None, f"Connection failed after {max_retries} attempts: {str(e)}"
-        except Exception as e:
-            return None, f"Unexpected error: {str(e)}"
-    
-    return None, "service unavailable"
+                return None, f"Downstream call error: {str(e)}"
+
+    return None, "Max retries exceeded"
 
 @router.post("/crawl")
 async def crawl(request: CrawlRequest):
     """
     接收URL并根据规则选择合适的下游爬虫服务进行处理
     """
+    start_time = time.time()
+    service_name = None
+
     try:
-        # 根据URL选择合适的服务
-        service_name = select_service(request.url)
+        # 如果客户端指定了强制服务，优先使用（健康可用时）
+        requested_service = request.force_service
+        allowed_services = {"colly", "scrapy", "crawlee", "playwright"}
+        if requested_service and requested_service in allowed_services:
+            if await check_service_health(requested_service):
+                service_name = requested_service
+            else:
+                logger.warning(f"Requested service '{requested_service}' is unhealthy, falling back to auto selection")
+                service_name = await select_service_with_fallback(request.url)
+        else:
+            # 使用智能调度选择服务
+            service_name = await select_service_with_fallback(request.url)
+
         service_url = get_service_url(service_name)
-        
+        logger.info(f"Selected service '{service_name}' for URL: {request.url}")
+
         # 调用下游服务（带重试机制）
         result, error = await call_service_with_retry(
-            service_url, 
+            service_url,
             {"url": request.url}
         )
-        
+
+        # 计算响应时间并更新服务统计
+        response_time = time.time() - start_time
+        success = result is not None
+
+        if service_name:
+            update_service_stats(service_name, response_time, success)
+
         if result:
             # 确保返回的数据包含source字段
             if "source" not in result:
                 result["source"] = service_name
-            
+
+            # 添加调度信息
+            result["scheduler_info"] = {
+                "selected_service": service_name,
+                "requested_service": requested_service,
+                "response_time": round(response_time, 3),
+                "timestamp": time.time()
+            }
+
             # 保存到数据库
             try:
-                saved_page = db_ops.save_raw_page(
+                # 构建page_metadata
+                page_metadata = {
+                    "title": result.get("title", ""),
+                    "content": result.get("content", ""),
+                    "scheduler_info": result["scheduler_info"]
+                }
+                
+                saved_page = DatabaseOperations.save_raw_page(
                     url=request.url,
                     title=result.get("title", ""),
                     content_raw=result.get("content", ""),
                     source=service_name,
-                    simhash=result.get("simhash")
+                    simhash=result.get("simhash"),
+                    metadata=page_metadata
                 )
+                
                 if saved_page:
-                    logger.info(f"Successfully saved page to database: {request.url}")
+                    logger.info(f"Successfully saved raw page to database: {request.url}")
                     result["database_id"] = saved_page.id
+                    
+                    # 启动清洗流水线（异步处理）
+                    html_content = result.get("html", "")
+                    raw_content = result.get("content", "")
+                    title = result.get("title", "")
+                    
+                    if html_content and raw_content:
+                        # 异步执行清洗流水线
+                        asyncio.create_task(
+                            process_cleaning_pipeline(
+                                raw_page_id=saved_page.id,
+                                url=request.url,
+                                title=title,
+                                html_content=html_content,
+                                raw_content=raw_content
+                            )
+                        )
+                        logger.info(f"Started cleaning pipeline for URL: {request.url}")
+                    else:
+                        logger.warning(f"Missing HTML or content for cleaning pipeline: {request.url}")
                 else:
                     logger.warning(f"Failed to save page to database: {request.url}")
             except Exception as e:
                 logger.error(f"Database save error for {request.url}: {e}")
                 # 不影响主要功能，继续返回结果
-            
+
             return result
         else:
             if isinstance(error, dict):
                 return error
             else:
                 return {"error": error}
-                    
+
     except Exception as e:
         return {"error": f"Unexpected error: {str(e)}"}
 
@@ -116,7 +185,7 @@ async def health():
     """
     services_status = {}
     service_names = ["colly", "scrapy", "crawlee", "playwright"]
-    
+
     async with httpx.AsyncClient(timeout=5.0) as client:
         for service_name in service_names:
             try:
@@ -128,10 +197,10 @@ async def health():
                     services_status[service_name] = "error"
             except:
                 services_status[service_name] = "error"
-    
+
     # 判断整体状态
     overall_status = "ok" if all(status == "ok" for status in services_status.values()) else "degraded"
-    
+
     return HealthResponse(
         status=overall_status,
         services=services_status
@@ -144,10 +213,10 @@ async def database_stats():
     """
     try:
         # 获取各来源的页面数量统计
-        source_counts = db_ops.get_page_count_by_source()
+        source_counts = DatabaseOperations.get_page_count_by_source()
         
         # 获取最近的页面
-        recent_pages = db_ops.get_recent_pages(limit=5)
+        recent_pages = DatabaseOperations.get_recent_pages(limit=5)
         recent_pages_data = [
             {
                 "id": page.id,
@@ -171,6 +240,294 @@ async def database_stats():
             "status": "error",
             "error": str(e)
         }
+
+@router.get("/scheduler/stats")
+async def scheduler_stats():
+    """
+    获取智能调度统计信息
+    """
+    from .utils import service_load_stats, service_health_cache, get_service_score
+    
+    try:
+        # 获取服务负载统计
+        stats_with_scores = {}
+        for service_name, stats in service_load_stats.items():
+            stats_with_scores[service_name] = {
+                **stats,
+                "score": round(get_service_score(service_name), 3),
+                "error_rate": round(stats["errors"] / max(stats["requests"], 1), 3),
+                "avg_response_time": round(stats["avg_response_time"], 3)
+            }
+        
+        # 获取健康状态缓存
+        health_status = {}
+        current_time = time.time()
+        for service_name, cache_entry in service_health_cache.items():
+            age = current_time - cache_entry["timestamp"]
+            health_status[service_name] = {
+                "healthy": cache_entry["healthy"],
+                "last_check": round(age, 1),
+                "cache_valid": age < 60  # health_cache_ttl
+            }
+        
+        return {
+            "status": "ok",
+            "service_stats": stats_with_scores,
+            "health_status": health_status,
+            "timestamp": current_time
+        }
+    except Exception as e:
+        logger.error(f"Scheduler stats error: {e}")
+        return {
+            "status": "error",
+            "error": str(e)
+        }
+
+
+async def call_cleaning_service(service_name: str, endpoint: str, data: dict, timeout: float = 30.0) -> tuple:
+    """
+    调用清洗服务的通用函数
+    
+    Args:
+        service_name: 服务名称（用于日志）
+        endpoint: 完整的服务端点URL
+        data: 请求数据
+        timeout: 超时时间
+    
+    Returns:
+        tuple: (result_data, error_message)
+    """
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(endpoint, json=data)
+            
+            if response.status_code == 200:
+                return response.json(), None
+            else:
+                error_msg = f"{service_name} service returned status {response.status_code}"
+                try:
+                    error_data = response.json()
+                    if "detail" in error_data:
+                        error_msg += f": {error_data['detail']}"
+                except:
+                    pass
+                return None, error_msg
+                
+    except httpx.TimeoutException:
+        return None, f"{service_name} service timeout"
+    except Exception as e:
+        return None, f"{service_name} service error: {str(e)}"
+
+
+async def process_cleaning_pipeline(raw_page_id: int, url: str, title: str, html_content: str, raw_content: str) -> Optional[dict]:
+    """
+    执行完整的清洗流水线：content extractor → noise filter → dedup → field extractor → summarizer
+    
+    Args:
+        raw_page_id: 原始页面ID
+        url: 页面URL
+        title: 页面标题
+        html_content: HTML内容
+        raw_content: 原始文本内容
+    
+    Returns:
+        dict: 清洗结果或None（如果失败）
+    """
+    logger.info(f"Starting cleaning pipeline for URL: {url}")
+    
+    try:
+        # 步骤1: Content Extractor - 从HTML中提取干净的文本
+        content_extractor_url = os.getenv("CONTENT_EXTRACTOR_SERVICE_URL", "http://content-extractor-service:8000")
+        extract_data = {
+            "url": url,
+            "raw_html": html_content
+        }
+        
+        extract_result, extract_error = await call_cleaning_service(
+            "Content Extractor", 
+            f"{content_extractor_url}/clean", 
+            extract_data
+        )
+        
+        if extract_error:
+            logger.error(f"Content extraction failed for {url}: {extract_error}")
+            return None
+            
+        clean_text = extract_result.get("clean_text", raw_content)
+        main_image = extract_result.get("image")
+        
+        # 步骤2: Noise Filter - 去除噪音
+        noise_filter_url = os.getenv("NOISE_FILTER_SERVICE_URL", "http://noise-filter-service:8000")
+        filter_data = {
+            "url": url,
+            "clean_text": clean_text
+        }
+        
+        filter_result, filter_error = await call_cleaning_service(
+            "Noise Filter",
+            f"{noise_filter_url}/filter",
+            filter_data
+        )
+        
+        if filter_error:
+            logger.warning(f"Noise filtering failed for {url}: {filter_error}, using original text")
+            filtered_text = clean_text
+        else:
+            filtered_text = filter_result.get("filtered_text", clean_text)
+        
+        # 步骤3: Dedup - 重复检测
+        dedup_url = os.getenv("DEDUP_SERVICE_URL", "http://dedup-service:8000")
+        dedup_data = {
+            "url": url,
+            "clean_text": filtered_text
+        }
+        
+        dedup_result, dedup_error = await call_cleaning_service(
+            "Dedup",
+            f"{dedup_url}/dedup",
+            dedup_data
+        )
+        
+        is_duplicate = False
+        similarity_score = 0.0
+        if dedup_error:
+            logger.warning(f"Dedup check failed for {url}: {dedup_error}")
+        else:
+            is_duplicate = dedup_result.get("is_duplicate", False)
+            similarity_score = dedup_result.get("similarity_score", 0.0)
+            # 将去重结果落库到 dedup_records
+            try:
+                duplicate_of = dedup_result.get("existing_id") if is_duplicate else None
+                DatabaseOperations.save_dedup_record(
+                    raw_page_id=raw_page_id,
+                    duplicate_of=duplicate_of,
+                    similarity_score=similarity_score,
+                    detection_method="simhash"
+                )
+            except Exception as e:
+                logger.warning(f"Failed to persist dedup record for {url}: {e}")
+        
+        # 如果是重复内容，记录但继续处理
+        if is_duplicate:
+            logger.info(f"Duplicate content detected for {url} (similarity: {similarity_score})")
+        
+        # 步骤4: Field Extractor - 提取结构化字段
+        field_extractor_url = os.getenv("FIELD_EXTRACTOR_SERVICE_URL", "http://field-extractor-service:8000")
+        field_data = {
+            "url": url,
+            "clean_text": filtered_text
+        }
+        
+        field_result, field_error = await call_cleaning_service(
+            "Field Extractor",
+            f"{field_extractor_url}/extract",
+            field_data
+        )
+        
+        extracted_fields = {}
+        if field_error:
+            logger.warning(f"Field extraction failed for {url}: {field_error}")
+        else:
+            extracted_fields = field_result.get("fields", {})
+        
+        # 步骤5: Summarizer - 生成摘要和标签
+        summarizer_url = os.getenv("SUMMARIZER_SERVICE_URL", "http://summarizer-classifier-service:8000")
+        summarize_data = {
+            "url": url,
+            "clean_text": filtered_text
+        }
+        
+        summarize_result, summarize_error = await call_cleaning_service(
+            "Summarizer",
+            f"{summarizer_url}/summarize",
+            summarize_data
+        )
+        
+        summary = ""
+        tags = []
+        if summarize_error:
+            logger.warning(f"Summarization failed for {url}: {summarize_error}")
+        else:
+            summary = summarize_result.get("summary", "")
+            tags = summarize_result.get("tags", [])
+        
+        # 计算质量分数（基于多个因素）
+        quality_score = calculate_quality_score(
+            filtered_text, 
+            extracted_fields, 
+            is_duplicate, 
+            similarity_score
+        )
+        
+        # 保存清洗后的数据到clean_pages表
+        clean_page = DatabaseOperations.save_clean_page(
+            raw_page_id=raw_page_id,
+            content_clean=filtered_text,
+            summary=summary,
+            tags=tags,
+            fields=extracted_fields,
+            quality_score=quality_score
+        )
+        
+        if clean_page:
+            logger.info(f"Successfully saved clean page for URL: {url}")
+            return {
+                "clean_page_id": clean_page.id,
+                "content_clean": filtered_text,
+                "summary": summary,
+                "tags": tags,
+                "fields": extracted_fields,
+                "quality_score": quality_score,
+                "is_duplicate": is_duplicate,
+                "similarity_score": similarity_score,
+                "main_image": main_image
+            }
+        else:
+            logger.error(f"Failed to save clean page for URL: {url}")
+            return None
+            
+    except Exception as e:
+        logger.error(f"Cleaning pipeline failed for {url}: {str(e)}")
+        return None
+
+
+def calculate_quality_score(content: str, fields: dict, is_duplicate: bool, similarity_score: float) -> float:
+    """
+    计算内容质量分数
+    
+    Args:
+        content: 清洗后的文本内容
+        fields: 提取的字段
+        is_duplicate: 是否重复
+        similarity_score: 相似度分数
+    
+    Returns:
+        float: 质量分数 (0.0-1.0)
+    """
+    score = 0.5  # 基础分数
+    
+    # 内容长度因子
+    content_length = len(content.strip())
+    if content_length > 1000:
+        score += 0.2
+    elif content_length > 500:
+        score += 0.1
+    elif content_length < 100:
+        score -= 0.2
+    
+    # 字段提取因子
+    field_count = len([v for v in fields.values() if v and str(v).strip()])
+    if field_count >= 3:
+        score += 0.2
+    elif field_count >= 1:
+        score += 0.1
+    
+    # 重复内容惩罚
+    if is_duplicate:
+        score -= similarity_score * 0.3
+    
+    # 确保分数在0-1范围内
+    return max(0.0, min(1.0, score))
 
 @router.get("/database/health")
 async def database_health():

@@ -46,12 +46,13 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"数据库连接失败，将在无数据库模式下运行: {e}")
         
-        # 启动浏览器（尝试）
+        # 启动浏览器（必须成功）
         try:
             await crawler.start_browser()
             logger.info("Playwright 浏览器启动成功")
         except Exception as e:
-            logger.warning(f"Playwright 浏览器启动失败，将在模拟模式下运行: {e}")
+            logger.error(f"Playwright 浏览器启动失败，服务无法正常运行: {e}")
+            raise RuntimeError(f"Failed to start Playwright browser: {e}")
         
         logger.info("Playwright 微服务启动成功")
         
@@ -95,12 +96,17 @@ async def crawl_page(request: CrawlRequest):
         timestamp = datetime.now().isoformat() + 'Z'
         try:
             if db.pool:
-                page_id = await db.insert_page(
+                page_metadata = {
+                    "title": page_data['title'],
+                    "content": page_data['content']
+                }
+                page_id = await db.insert_raw_page(
                     url=page_data['url'],
                     title=page_data['title'],
-                    content=page_data['content'],
+                    content_raw=page_data.get('html', ''),
+                    page_metadata=page_metadata,
                     source="playwright",
-                    timestamp=timestamp
+                    fetched_at=timestamp
                 )
             else:
                 # 无数据库模式，使用随机 ID

@@ -1,5 +1,5 @@
 import puppeteer from 'puppeteer';
-import { savePage } from './db';
+import { saveRawPage } from './db';
 import { logger } from './logger';
 
 // 爬取结果接口
@@ -71,12 +71,16 @@ export async function crawlPageSimple(url: string): Promise<CrawlResult> {
       return pElements.map(p => p.textContent?.trim()).filter(text => text && text.length > 0);
     });
     
+    // 获取完整HTML内容
+    const html = await page.content();
+    
     const content = paragraphs.join('\n\n');
     
     const result: CrawlResult = {
       url,
       title,
       content: content || 'No content found',
+      html,
       source: 'crawlee',
       timestamp: new Date().toISOString()
     };
@@ -85,14 +89,16 @@ export async function crawlPageSimple(url: string): Promise<CrawlResult> {
     
     // 保存到数据库
     try {
-      await savePage({
+      await saveRawPage({
         url: result.url,
         title: result.title,
-        content: result.content,
-        source: 'puppeteer',
-        timestamp: new Date()
+        content_raw: result.content,
+        source: 'crawlee',
+        fetched_at: new Date(),
+        page_metadata: '{}',
+        status: 'completed'
       });
-      logger.info(`Saved page data to database for ${url}`);
+      logger.info(`Saved raw page data to database for ${url}`);
     } catch (dbError) {
       logger.warn(`Failed to save to database: ${dbError}`);
       // 不影响爬取结果

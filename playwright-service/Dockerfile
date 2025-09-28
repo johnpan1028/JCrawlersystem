@@ -22,8 +22,10 @@ COPY requirements.txt .
 # 安装 Python 依赖
 RUN pip install --no-cache-dir -r requirements.txt
 
-# 先安装 Playwright 浏览器，然后手动安装依赖
-RUN playwright install chromium
+# 复制应用代码
+COPY app/ ./app/
+
+# 先安装浏览器依赖
 RUN apt-get update && apt-get install -y \
     libnss3 \
     libnspr4 \
@@ -36,14 +38,19 @@ RUN apt-get update && apt-get install -y \
     libgbm1 \
     libxss1 \
     libasound2 \
+    libcups2 \
+    libxfixes3 \
+    libpango-1.0-0 \
+    libcairo2 \
     && rm -rf /var/lib/apt/lists/*
-
-# 复制应用代码
-COPY app/ ./app/
 
 # 创建非 root 用户
 RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app
+
 USER appuser
+
+# 在用户环境下安装 Playwright 浏览器
+RUN playwright install chromium
 
 # 暴露端口
 EXPOSE 8000

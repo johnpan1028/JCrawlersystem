@@ -38,7 +38,7 @@ async def root():
 @app.get("/health")
 async def health_check():
     """健康检查接口"""
-    return {"status": "healthy", "service": "summarizer-classifier-service"}
+    return {"status": "ok", "service": "summarizer-classifier-service"}
 
 @app.post("/summarize", response_model=SummarizeResponse)
 async def summarize_text(request: SummarizeRequest):

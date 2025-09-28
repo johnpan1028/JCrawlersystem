@@ -4,14 +4,17 @@ import { logger } from './logger';
 // 数据库连接池
 let pool: Pool | null = null;
 
-// 页面数据接口
-export interface Page {
+// 原始页面数据接口
+export interface RawPage {
   id?: number;
   url: string;
   title: string;
-  content: string;
+  content_raw: string;
   source: string;
-  timestamp: Date;
+  fetched_at: Date;
+  simhash?: string;
+  page_metadata?: string;
+  status?: string;
   created_at?: Date;
 }
 
@@ -19,7 +22,12 @@ export interface Page {
  * 初始化数据库连接池
  */
 export async function initDB(): Promise<void> {
-  const databaseUrl = process.env.DATABASE_URL || 'postgresql://admin:secret@localhost:5432/crawler_db';
+  let databaseUrl = process.env.DATABASE_URL || 'postgresql://admin:secret@postgres:5432/crawler_db?sslmode=disable';
+  
+  // Node.js的pg驱动不支持postgresql+psycopg2前缀，需要转换
+  if (databaseUrl.startsWith('postgresql+psycopg2')) {
+    databaseUrl = databaseUrl.replace('postgresql+psycopg2', 'postgresql');
+  }
   
   try {
     const needsSslDisable = databaseUrl.includes('sslmode=disable') || databaseUrl.includes('ssl=false');
@@ -65,60 +73,29 @@ export async function createTables(): Promise<void> {
     return;
   }
   
-  // 创建pages表，与其他服务保持一致
-  const createTableQuery = `
-    CREATE TABLE IF NOT EXISTS pages (
-      id SERIAL PRIMARY KEY,
-      url VARCHAR(2048) NOT NULL,
-      title TEXT,
-      content TEXT,
-      source VARCHAR(50) NOT NULL,
-      timestamp TIMESTAMP WITH TIME ZONE NOT NULL,
-      created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-    );
-  `;
-  
-  // 创建索引
-  const indexQueries = [
-    'CREATE INDEX IF NOT EXISTS idx_pages_url ON pages(url);',
-    'CREATE INDEX IF NOT EXISTS idx_pages_timestamp ON pages(timestamp);',
-    'CREATE INDEX IF NOT EXISTS idx_pages_source ON pages(source);'
-  ];
-  
-  try {
-    const client = await pool.connect();
-    
-    try {
-      // 创建表
-      await client.query(createTableQuery);
-      
-      // 创建索引
-      for (const query of indexQueries) {
-        await client.query(query);
-      }
-      
-      logger.info('Database tables created successfully');
-    } finally {
-      client.release();
-    }
-  } catch (error) {
-    logger.error(`Failed to create tables: ${error}`);
-    throw error;
-  }
+  // 使用统一的raw_pages表结构，定义在database/models.py中
+  logger.info('Using existing raw_pages table structure defined in database/models.py');
 }
 
 /**
- * 保存页面数据到数据库
+ * 保存原始页面数据到数据库
  */
-export async function savePage(pageData: Omit<Page, 'id' | 'created_at'>): Promise<boolean> {
+export async function saveRawPage(pageData: Omit<RawPage, 'id' | 'created_at'>): Promise<boolean> {
   if (!pool) {
     logger.warn('Database not connected, skipping save');
     return false;
   }
   
   const query = `
-    INSERT INTO pages (url, title, content, source, timestamp)
-    VALUES ($1, $2, $3, $4, $5)
+    INSERT INTO raw_pages (url, title, content_raw, source, fetched_at, simhash, page_metadata, status)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    ON CONFLICT (url, source) DO UPDATE SET
+      title = EXCLUDED.title,
+      content_raw = EXCLUDED.content_raw,
+      fetched_at = EXCLUDED.fetched_at,
+      simhash = EXCLUDED.simhash,
+      page_metadata = EXCLUDED.page_metadata,
+      status = EXCLUDED.status
   `;
   
   try {
@@ -128,35 +105,38 @@ export async function savePage(pageData: Omit<Page, 'id' | 'created_at'>): Promi
       await client.query(query, [
         pageData.url,
         pageData.title,
-        pageData.content,
+        pageData.content_raw,
         pageData.source,
-        pageData.timestamp
+        pageData.fetched_at,
+        pageData.simhash || null,
+        pageData.page_metadata || '{}',
+        pageData.status || 'completed'
       ]);
       
-      logger.info(`Page saved successfully: ${pageData.url}`);
+      logger.info(`Raw page saved successfully: ${pageData.url}`);
       return true;
     } finally {
       client.release();
     }
   } catch (error) {
-    logger.error(`Failed to save page ${pageData.url}: ${error}`);
+    logger.error(`Failed to save raw page ${pageData.url}: ${error}`);
     return false;
   }
 }
 
 /**
- * 根据URL获取页面数据
+ * 根据URL获取原始页面数据
  */
-export async function getPageByUrl(url: string): Promise<Page | null> {
+export async function getRawPageByUrl(url: string): Promise<RawPage | null> {
   if (!pool) {
     logger.warn('Database not connected');
     return null;
   }
   
   const query = `
-    SELECT id, url, title, content, source, timestamp, created_at
-    FROM pages
-    WHERE url = $1
+    SELECT id, url, title, content_raw, source, fetched_at, simhash, page_metadata, status, created_at
+    FROM raw_pages
+    WHERE url = $1 AND source = 'crawlee'
     ORDER BY created_at DESC
     LIMIT 1
   `;
@@ -173,9 +153,12 @@ export async function getPageByUrl(url: string): Promise<Page | null> {
           id: row.id,
           url: row.url,
           title: row.title,
-          content: row.content,
+          content_raw: row.content_raw,
           source: row.source,
-          timestamp: row.timestamp,
+          fetched_at: row.fetched_at,
+          simhash: row.simhash,
+          page_metadata: row.page_metadata,
+          status: row.status,
           created_at: row.created_at
         };
       }
@@ -183,7 +166,7 @@ export async function getPageByUrl(url: string): Promise<Page | null> {
       client.release();
     }
   } catch (error) {
-    logger.error(`Failed to get page by URL ${url}: ${error}`);
+    logger.error(`Failed to get raw page by URL ${url}: ${error}`);
   }
   
   return null;

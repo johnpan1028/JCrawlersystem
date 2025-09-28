@@ -98,7 +98,7 @@ async def health_check():
     logger.info("执行健康检查")
     
     return HealthResponse(
-        status="healthy",
+        status="ok",
         timestamp=datetime.utcnow().isoformat() + "Z"
     )
 

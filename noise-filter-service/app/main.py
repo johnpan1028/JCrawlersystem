@@ -59,7 +59,7 @@ async def filter_text(request: FilterRequest):
 @app.get("/health")
 async def health_check():
     """健康检查接口"""
-    return {"status": "healthy", "service": "noise-filter-service"}
+    return {"status": "ok", "service": "noise-filter-service"}
 
 if __name__ == "__main__":
     import uvicorn

@@ -1,0 +1,50 @@
+# Runtime data and logs
+data/
+*.log
+*.json
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.so
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+dist/
+build/
+*.egg-info/
+
+# Test artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Node modules
+node_modules/
+npm-debug.log*
+
+# Backup files
+backups/
+
+# Docker volumes
+postgres/
+
+# Temporary files
+*.tmp
+*.temp
+crawl_*.json

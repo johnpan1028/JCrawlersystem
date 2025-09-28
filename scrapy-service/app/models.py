@@ -7,7 +7,7 @@ class CrawlResult(BaseModel):
     url: str
     title: str
     content: str
-    html: Optional[str] = None
+    html: str
     source: str
     timestamp: datetime
     
@@ -24,15 +24,18 @@ class HealthResponse(BaseModel):
     """健康检查响应模型"""
     status: str
 
-class Page(BaseModel):
-    """页面数据模型"""
+class RawPage(BaseModel):
+    """原始页面数据模型"""
     id: Optional[int] = None
     url: str
     title: str
-    content: str
+    content_raw: str
     html: Optional[str] = None
     source: str
-    timestamp: datetime
+    fetched_at: datetime
+    simhash: Optional[str] = None
+    page_metadata: Optional[str] = '{}'
+    status: Optional[str] = 'completed'
     created_at: Optional[datetime] = None
     
     class Config:

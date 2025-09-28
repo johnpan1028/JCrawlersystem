@@ -11,7 +11,7 @@ import os
 import sys
 
 from models import CrawlResult
-from db import save_page
+from db import save_raw_page
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +79,11 @@ class BasicSpider(scrapy.Spider):
                 "content": content,
                 "html": response.text,
                 "source": "scrapy",
-                "timestamp": datetime.utcnow()
+                "timestamp": datetime.utcnow(),
+                "content_raw": response.text,
+                "fetched_at": datetime.utcnow(),
+                "page_metadata": {"title": title, "content": content},
+                "status": "success"
             }
             
             # 如果有队列，将结果放入队列
@@ -159,7 +163,7 @@ async def crawl_page(url: str) -> Optional[CrawlResult]:
                 raise Exception(result_data["error"])
             
             # 保存到数据库
-            await save_page(result_data)
+            await save_raw_page(result_data)
             
             # 返回结果
             return CrawlResult(**result_data)
