@@ -3,7 +3,8 @@ FROM python:3.11-slim
 WORKDIR /app
 
 ENV PYTHONPATH=/app \
-    PORT=8000
+    PORT=8000 \
+    DEEPSEEK_API_KEY=""
 
 RUN apt-get update && apt-get install -y \
     curl \

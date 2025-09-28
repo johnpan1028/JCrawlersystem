@@ -8,15 +8,30 @@ import random
 from typing import Dict, Any, Optional, List
 from .utils import select_service, get_service_url, select_service_with_fallback, update_service_stats, check_service_health
 from .database import DatabaseOperations
+from .deepseek_agent import decide_crawler, cleanup_or_fallback, finalize_output
+from .dispatcher import IntelligentDispatcher
+from .task_status import get_task_manager, TaskInfo
 import logging
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+fallback_priority = {
+    'playwright': ['crawlee', 'scrapy', 'colly'],
+    'crawlee': ['scrapy', 'colly'],
+    'scrapy': ['colly'],
+    'colly': []
+}
+
 
 class CrawlRequest(BaseModel):
     url: str
     force_service: Optional[str] = None
+
+class OrchestrationRequest(BaseModel):
+    url: str
+    features: Optional[Dict[str, Any]] = None
+    priority: Optional[str] = "normal"  # low, normal, high
 
 class HealthResponse(BaseModel):
     status: str
@@ -87,10 +102,23 @@ async def crawl(request: CrawlRequest):
                 service_name = requested_service
             else:
                 logger.warning(f"Requested service '{requested_service}' is unhealthy, falling back to auto selection")
-                service_name = await select_service_with_fallback(request.url)
+                # 使用 DeepSeek 进行智能爬虫选择
+                deepseek_service = decide_crawler(request.url)
+                if deepseek_service and deepseek_service in allowed_services and await check_service_health(deepseek_service):
+                    service_name = deepseek_service
+                    logger.info(f"DeepSeek recommended service '{deepseek_service}' for URL: {request.url}")
+                else:
+                    service_name = await select_service_with_fallback(request.url)
         else:
-            # 使用智能调度选择服务
-            service_name = await select_service_with_fallback(request.url)
+            # 优先使用 DeepSeek 进行智能爬虫选择
+            deepseek_service = decide_crawler(request.url)
+            if deepseek_service and deepseek_service in allowed_services and await check_service_health(deepseek_service):
+                service_name = deepseek_service
+                logger.info(f"DeepSeek recommended service '{deepseek_service}' for URL: {request.url}")
+            else:
+                # 如果 DeepSeek 推荐失败，回退到传统智能调度
+                logger.warning(f"DeepSeek crawler selection failed, falling back to traditional scheduling")
+                service_name = await select_service_with_fallback(request.url)
 
         service_url = get_service_url(service_name)
         logger.info(f"Selected service '{service_name}' for URL: {request.url}")
@@ -101,12 +129,32 @@ async def crawl(request: CrawlRequest):
             {"url": request.url}
         )
 
-        # 计算响应时间并更新服务统计
         response_time = time.time() - start_time
         success = result is not None
 
         if service_name:
             update_service_stats(service_name, response_time, success)
+
+        if not success:
+            for candidate in fallback_priority.get(service_name, []):
+                if not await check_service_health(candidate):
+                    continue
+                logger.warning(f"Primary service '{service_name}' failed for {request.url}, trying fallback '{candidate}'")
+                fallback_start = time.time()
+                fallback_result, fallback_error = await call_service_with_retry(
+                    get_service_url(candidate),
+                    {"url": request.url}
+                )
+                fallback_time = time.time() - fallback_start
+                update_service_stats(candidate, fallback_time, fallback_result is not None)
+                if fallback_result:
+                    result = fallback_result
+                    error = fallback_error
+                    service_name = candidate
+                    success = True
+                    break
+
+        response_time = time.time() - start_time
 
         if result:
             # 确保返回的数据包含source字段
@@ -177,6 +225,40 @@ async def crawl(request: CrawlRequest):
 
     except Exception as e:
         return {"error": f"Unexpected error: {str(e)}"}
+
+@router.post("/orchestrate")
+async def orchestrate(request: OrchestrationRequest):
+    """
+    智能调度端点 - 使用新的dispatcher进行智能化动态调度
+    """
+    try:
+        # 创建智能调度器实例
+        dispatcher = IntelligentDispatcher()
+        
+        # 执行智能调度
+        async with dispatcher:
+            result = await dispatcher.orchestrate(
+                url=request.url,
+                features=request.features or {},
+                priority=request.priority
+            )
+        
+        return {
+            "status": "success",
+            "task_id": result.get("task_id"),
+            "url": request.url,
+            "result": result,
+            "timestamp": time.time()
+        }
+        
+    except Exception as e:
+        logger.error(f"Orchestration failed for {request.url}: {str(e)}")
+        return {
+            "status": "error",
+            "url": request.url,
+            "error": str(e),
+            "timestamp": time.time()
+        }
 
 @router.get("/health", response_model=HealthResponse)
 async def health():
@@ -353,7 +435,10 @@ async def process_cleaning_pipeline(raw_page_id: int, url: str, title: str, html
             logger.error(f"Content extraction failed for {url}: {extract_error}")
             return None
             
-        clean_text = extract_result.get("clean_text", raw_content)
+        clean_text = extract_result.get("clean_text", raw_content) or raw_content or ""
+        if not str(clean_text).strip():
+            logger.warning(f"Content extractor returned empty text for {url}, falling back to raw content")
+            clean_text = raw_content or ""
         main_image = extract_result.get("image")
         
         # 步骤2: Noise Filter - 去除噪音
@@ -370,11 +455,25 @@ async def process_cleaning_pipeline(raw_page_id: int, url: str, title: str, html
         )
         
         if filter_error:
-            logger.warning(f"Noise filtering failed for {url}: {filter_error}, using original text")
-            filtered_text = clean_text
+            logger.warning(f"Noise filtering failed for {url}: {filter_error}, trying DeepSeek cleanup")
+            # ʹ�� DeepSeek �����ı�������Ϊ���˷���
+            deepseek_cleaned = cleanup_or_fallback(clean_text)
+            filtered_text = deepseek_cleaned if deepseek_cleaned else clean_text
+            if deepseek_cleaned:
+                logger.info(f"DeepSeek cleanup successful for {url}")
+            else:
+                logger.warning(f"DeepSeek cleanup also failed for {url}, using original text")
         else:
             filtered_text = filter_result.get("filtered_text", clean_text)
-        
+            if not filtered_text or not str(filtered_text).strip():
+                logger.warning(f"Noise filter returned empty content for {url}, using DeepSeek cleanup fallback")
+                deepseek_cleaned = cleanup_or_fallback(clean_text)
+                filtered_text = deepseek_cleaned if deepseek_cleaned else clean_text
+        filtered_text = filtered_text or clean_text
+        if not str(filtered_text).strip():
+            logger.warning(f"No usable text after filtering for {url}, reverting to original content")
+            filtered_text = clean_text or raw_content or ""
+
         # 步骤3: Dedup - 重复检测
         dedup_url = os.getenv("DEDUP_SERVICE_URL", "http://dedup-service:8000")
         dedup_data = {
@@ -382,35 +481,42 @@ async def process_cleaning_pipeline(raw_page_id: int, url: str, title: str, html
             "clean_text": filtered_text
         }
         
-        dedup_result, dedup_error = await call_cleaning_service(
-            "Dedup",
-            f"{dedup_url}/dedup",
-            dedup_data
-        )
-        
+        dedup_result = None
+        dedup_error = None
         is_duplicate = False
         similarity_score = 0.0
-        if dedup_error:
-            logger.warning(f"Dedup check failed for {url}: {dedup_error}")
+        if str(filtered_text).strip():
+            dedup_result, dedup_error = await call_cleaning_service(
+                "Dedup",
+                f"{dedup_url}/dedup",
+                dedup_data
+            )
+            if dedup_error:
+                logger.warning(f"Dedup check failed for {url}: {dedup_error}")
+            else:
+                is_duplicate = dedup_result.get("is_duplicate", False)
+                similarity_score = dedup_result.get("similarity_score", 0.0)
+                try:
+                    duplicate_of = None
+                    if is_duplicate:
+                        existing_url = dedup_result.get("existing_url")
+                        if existing_url:
+                            existing_page = DatabaseOperations.get_raw_page_by_url(existing_url)
+                            if existing_page:
+                                duplicate_of = existing_page.id
+                    DatabaseOperations.save_dedup_record(
+                        raw_page_id=raw_page_id,
+                        duplicate_of=duplicate_of,
+                        similarity_score=similarity_score,
+                        detection_method="simhash"
+                    )
+                except Exception as e:
+                    logger.warning(f"Failed to persist dedup record for {url}: {e}")
         else:
-            is_duplicate = dedup_result.get("is_duplicate", False)
-            similarity_score = dedup_result.get("similarity_score", 0.0)
-            # 将去重结果落库到 dedup_records
-            try:
-                duplicate_of = dedup_result.get("existing_id") if is_duplicate else None
-                DatabaseOperations.save_dedup_record(
-                    raw_page_id=raw_page_id,
-                    duplicate_of=duplicate_of,
-                    similarity_score=similarity_score,
-                    detection_method="simhash"
-                )
-            except Exception as e:
-                logger.warning(f"Failed to persist dedup record for {url}: {e}")
-        
-        # 如果是重复内容，记录但继续处理
+            logger.warning(f"Skipping deduplication for {url} because text is empty")
+
         if is_duplicate:
             logger.info(f"Duplicate content detected for {url} (similarity: {similarity_score})")
-        
         # 步骤4: Field Extractor - 提取结构化字段
         field_extractor_url = os.getenv("FIELD_EXTRACTOR_SERVICE_URL", "http://field-extractor-service:8000")
         field_data = {
@@ -418,51 +524,66 @@ async def process_cleaning_pipeline(raw_page_id: int, url: str, title: str, html
             "clean_text": filtered_text
         }
         
-        field_result, field_error = await call_cleaning_service(
-            "Field Extractor",
-            f"{field_extractor_url}/extract",
-            field_data
-        )
-        
         extracted_fields = {}
-        if field_error:
-            logger.warning(f"Field extraction failed for {url}: {field_error}")
+        if str(filtered_text).strip():
+            field_result, field_error = await call_cleaning_service(
+                "Field Extractor",
+                f"{field_extractor_url}/extract",
+                field_data
+            )
+            if field_error:
+                logger.warning(f"Field extraction failed for {url}: {field_error}")
+            else:
+                extracted_fields = field_result.get("fields", {})
         else:
-            extracted_fields = field_result.get("fields", {})
-        
-        # 步骤5: Summarizer - 生成摘要和标签
-        summarizer_url = os.getenv("SUMMARIZER_SERVICE_URL", "http://summarizer-classifier-service:8000")
-        summarize_data = {
-            "url": url,
-            "clean_text": filtered_text
-        }
-        
-        summarize_result, summarize_error = await call_cleaning_service(
-            "Summarizer",
-            f"{summarizer_url}/summarize",
-            summarize_data
-        )
-        
+            logger.warning(f"Skipping field extraction for {url} because text is empty")
+
+        # ����5: Summarizer - ����ժҪ�ͱ�ǩ������ʹ�� DeepSeek
+        # 步骤5: Summarizer - 生成摘要和标签，优先使用 DeepSeek
         summary = ""
         tags = []
-        if summarize_error:
-            logger.warning(f"Summarization failed for {url}: {summarize_error}")
-        else:
-            summary = summarize_result.get("summary", "")
-            tags = summarize_result.get("tags", [])
         
-        # 计算质量分数（基于多个因素）
+        # 首先尝试使用 DeepSeek 生成摘要和标签
+        summary_input_text = filtered_text if str(filtered_text).strip() else (clean_text or raw_content or "")
+        deepseek_result = finalize_output(summary_input_text)
+        if deepseek_result:
+            summary = deepseek_result.get("summary", "")
+            tags = deepseek_result.get("tags", [])
+            logger.info(f"DeepSeek summarization successful for {url}")
+        else:
+            # DeepSeek 失败时，回退到传统 Summarizer 服务
+            logger.warning(f"DeepSeek summarization failed for {url}, falling back to traditional summarizer")
+            summarizer_url = os.getenv("SUMMARIZER_SERVICE_URL", "http://summarizer-classifier-service:8000")
+            summarize_data = {
+                "url": url,
+                "clean_text": summary_input_text
+            }
+            
+            summarize_result, summarize_error = await call_cleaning_service(
+                "Summarizer",
+                f"{summarizer_url}/summarize",
+                summarize_data
+            )
+            
+            if summarize_error:
+                logger.warning(f"Traditional summarization also failed for {url}: {summarize_error}")
+            else:
+                summary = summarize_result.get("summary", "")
+                tags = summarize_result.get("tags", [])
+        
+        # Compute final quality score
+        final_content = filtered_text if str(filtered_text).strip() else (clean_text or raw_content or "")
         quality_score = calculate_quality_score(
-            filtered_text, 
+            final_content, 
             extracted_fields, 
             is_duplicate, 
             similarity_score
         )
-        
-        # 保存清洗后的数据到clean_pages表
+
+        # Persist cleaned payload into clean_pages
         clean_page = DatabaseOperations.save_clean_page(
             raw_page_id=raw_page_id,
-            content_clean=filtered_text,
+            content_clean=final_content,
             summary=summary,
             tags=tags,
             fields=extracted_fields,
@@ -473,7 +594,7 @@ async def process_cleaning_pipeline(raw_page_id: int, url: str, title: str, html
             logger.info(f"Successfully saved clean page for URL: {url}")
             return {
                 "clean_page_id": clean_page.id,
-                "content_clean": filtered_text,
+                "content_clean": final_content,
                 "summary": summary,
                 "tags": tags,
                 "fields": extracted_fields,
@@ -549,3 +670,45 @@ async def database_health():
             "database_connected": False,
             "error": str(e)
         }
+
+@router.get("/status/{task_id}")
+async def get_task_status(task_id: str):
+    """
+    获取任务状态信息
+    
+    Args:
+        task_id: 任务ID (UUID字符串)
+        
+    Returns:
+        任务状态详细信息，包括进度、当前步骤、心跳时间等
+    """
+    try:
+        task_manager = get_task_manager()
+        task_info = task_manager.get_task(task_id)
+        
+        if not task_info:
+            raise HTTPException(
+                status_code=404, 
+                detail=f"Task not found: {task_id}"
+            )
+        
+        # 检查任务是否超时
+        if task_info.status == "running":
+            timeout_tasks = task_manager.check_timeout_tasks()
+            if task_id in timeout_tasks:
+                # 重新获取更新后的任务信息
+                task_info = task_manager.get_task(task_id)
+        
+        return {
+            "success": True,
+            "task": task_info.to_dict()
+        }
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Get task status error: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Internal server error: {str(e)}"
+        )

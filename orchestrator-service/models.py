@@ -11,6 +11,7 @@ JCrawlersystem SQLAlchemy ORM Models
 
 from datetime import datetime
 from typing import List, Optional
+import uuid
 from sqlalchemy import (
     Column, Integer, String, Text, DateTime, BigInteger, 
     Numeric, ForeignKey, CheckConstraint, UniqueConstraint,
@@ -19,7 +20,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import declarative_base
 from sqlalchemy.orm import relationship, Session
 from sqlalchemy.sql import func
-from sqlalchemy.dialects.postgresql import JSONB, ARRAY, BIGINT
+from sqlalchemy.dialects.postgresql import JSONB, ARRAY, BIGINT, UUID
 from sqlalchemy import TIMESTAMP
 
 # 创建基类
@@ -288,6 +289,196 @@ class DedupRecord(Base):
 # ========================================
 # 辅助函数和查询方法
 # ========================================
+}
+
+
+class TaskStatus(Base):
+    """
+    任务状态跟踪模型
+    
+    用于跟踪爬虫任务的执行状态和心跳检测
+    """
+    __tablename__ = 'task_status'
+    
+    # 主键 - 使用 UUID 作为任务ID
+    task_id = Column(
+        UUID(as_uuid=True), 
+        primary_key=True, 
+        default=uuid.uuid4,
+        comment='任务唯一标识符'
+    )
+    
+    # 任务基本信息
+    url = Column(Text, nullable=False, comment='目标URL')
+    task_type = Column(
+        String(50), 
+        nullable=False, 
+        default='crawl',
+        comment='任务类型: crawl/clean/export'
+    )
+    
+    # 状态信息
+    status = Column(
+        String(20), 
+        nullable=False, 
+        default='pending',
+        comment='任务状态: pending/running/completed/failed/timeout'
+    )
+    
+    current_step = Column(
+        String(50),
+        comment='当前执行步骤: scout/use_colly/use_scrapy/use_playwright/run_cleaning/export_markdown'
+    )
+    
+    # 进度信息
+    progress = Column(
+        Integer, 
+        default=0, 
+        comment='任务进度百分比 (0-100)'
+    )
+    
+    total_steps = Column(
+        Integer, 
+        default=0, 
+        comment='总步骤数'
+    )
+    
+    completed_steps = Column(
+        Integer, 
+        default=0, 
+        comment='已完成步骤数'
+    )
+    
+    # 时间戳
+    created_at = Column(
+        TIMESTAMP(timezone=True), 
+        default=func.now(), 
+        nullable=False,
+        comment='任务创建时间'
+    )
+    
+    started_at = Column(
+        TIMESTAMP(timezone=True),
+        comment='任务开始执行时间'
+    )
+    
+    updated_at = Column(
+        TIMESTAMP(timezone=True), 
+        default=func.now(), 
+        onupdate=func.now(),
+        nullable=False,
+        comment='最后更新时间'
+    )
+    
+    completed_at = Column(
+        TIMESTAMP(timezone=True),
+        comment='任务完成时间'
+    )
+    
+    # 心跳检测
+    last_heartbeat = Column(
+        TIMESTAMP(timezone=True), 
+        default=func.now(),
+        nullable=False,
+        comment='最后心跳时间'
+    )
+    
+    heartbeat_interval = Column(
+        Integer, 
+        default=30, 
+        comment='心跳间隔(秒)'
+    )
+    
+    # 错误信息
+    error_message = Column(Text, comment='错误信息')
+    error_details = Column(JSONB, comment='详细错误信息')
+    
+    # 任务结果和元数据
+    result_data = Column(JSONB, comment='任务执行结果数据')
+    metadata = Column(JSONB, default={}, comment='任务元数据')
+    
+    # 约束
+    __table_args__ = (
+        CheckConstraint(
+            "task_type IN ('crawl', 'clean', 'export')",
+            name='ck_task_status_task_type'
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'running', 'completed', 'failed', 'timeout')",
+            name='ck_task_status_status'
+        ),
+        CheckConstraint(
+            "current_step IN ('scout', 'use_colly', 'use_scrapy', 'use_playwright', 'run_cleaning', 'export_markdown')",
+            name='ck_task_status_current_step'
+        ),
+        CheckConstraint(
+            "progress >= 0 AND progress <= 100",
+            name='ck_task_status_progress'
+        ),
+        CheckConstraint(
+            "completed_steps >= 0",
+            name='ck_task_status_completed_steps'
+        ),
+        CheckConstraint(
+            "total_steps >= 0",
+            name='ck_task_status_total_steps'
+        ),
+        CheckConstraint(
+            "heartbeat_interval > 0",
+            name='ck_task_status_heartbeat_interval'
+        ),
+    )
+    
+    def __repr__(self) -> str:
+        return (
+            f"<TaskStatus(task_id={self.task_id}, url='{self.url[:50]}...', "
+            f"status='{self.status}', current_step='{self.current_step}', "
+            f"progress={self.progress}%)>"
+        )
+    
+    def to_dict(self) -> dict:
+        """转换为字典格式"""
+        return {
+            'task_id': str(self.task_id),
+            'url': self.url,
+            'task_type': self.task_type,
+            'status': self.status,
+            'current_step': self.current_step,
+            'progress': self.progress,
+            'total_steps': self.total_steps,
+            'completed_steps': self.completed_steps,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'started_at': self.started_at.isoformat() if self.started_at else None,
+            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
+            'completed_at': self.completed_at.isoformat() if self.completed_at else None,
+            'last_heartbeat': self.last_heartbeat.isoformat() if self.last_heartbeat else None,
+            'heartbeat_interval': self.heartbeat_interval,
+            'error_message': self.error_message,
+            'error_details': self.error_details,
+            'result_data': self.result_data,
+            'metadata': self.metadata
+        }
+    
+    def is_timeout(self, timeout_seconds: int = 300) -> bool:
+        """检查任务是否超时"""
+        if not self.last_heartbeat:
+            return True
+        
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        time_diff = (now - self.last_heartbeat.replace(tzinfo=timezone.utc)).total_seconds()
+        return time_diff > timeout_seconds
+    
+    def update_heartbeat(self):
+        """更新心跳时间"""
+        self.last_heartbeat = func.now()
+    
+    def calculate_progress(self) -> int:
+        """根据已完成步骤计算进度百分比"""
+        if self.total_steps <= 0:
+            return 0
+        return min(100, int((self.completed_steps / self.total_steps) * 100))
+
 
 class DatabaseQueries:
     """
@@ -355,5 +546,6 @@ __all__ = [
     'RawPage', 
     'CleanPage', 
     'DedupRecord',
+    'TaskStatus',
     'DatabaseQueries'
 ]

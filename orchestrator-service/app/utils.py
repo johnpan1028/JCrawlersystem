@@ -3,9 +3,61 @@ import re
 import time
 import random
 from urllib.parse import urlparse
-from typing import Dict, List
+from typing import Dict, List, Any
 import httpx
 import asyncio
+
+# 新增：安全字符串与JSON处理工具函数
+def safe_str(value: Any, default: str = "") -> str:
+    """
+    将任意值安全地转换为UTF-8字符串，避免出现类似
+    "utf-8 codec can't decode byte 0xb2" 的编码错误。
+    - None → default
+    - bytes → utf-8 (replace) 或 latin-1 (replace)
+    - 其他类型 → str，再做utf-8清洗
+    """
+    try:
+        if value is None:
+            return default
+        if isinstance(value, bytes):
+            try:
+                return value.decode("utf-8", errors="replace")
+            except Exception:
+                return value.decode("latin-1", errors="replace")
+        s = value if isinstance(value, str) else str(value)
+        try:
+            # 强制按UTF-8替换非法字节
+            return s.encode("utf-8", errors="replace").decode("utf-8", errors="replace")
+        except Exception:
+            return s
+    except Exception:
+        return default
+
+def safe_json(obj: Any) -> Any:
+    """
+    递归清洗JSON可序列化对象中的字符串，保证UTF-8安全。
+    - 对dict的键和值做处理
+    - 对list的元素做处理
+    - 对str/bytes做safe_str处理
+    - 其他类型原样返回
+    """
+    try:
+        if isinstance(obj, dict):
+            return {safe_str(k): safe_json(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [safe_json(v) for v in obj]
+        if isinstance(obj, (str, bytes)):
+            return safe_str(obj)
+        return obj
+    except Exception:
+        return obj
+
+def safe_tags(tags: List[str]) -> List[str]:
+    """对标签列表进行清洗与裁剪，保证每个标签UTF-8安全且长度合理。"""
+    try:
+        return [safe_str(tag)[:50] for tag in (tags or []) if tag is not None]
+    except Exception:
+        return []
 
 # 服务健康状态缓存
 service_health_cache = {}
